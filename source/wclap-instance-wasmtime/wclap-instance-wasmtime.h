@@ -529,6 +529,8 @@ struct InstanceImpl {
 	bool threadAttach(uint64_t startArg); // on the instance that becomes the thread
 	bool threadDetach(int32_t tid, uint64_t startArg); // on that instance: runs `wasi_thread_start`, which exits the thread
 	bool threadJoin(uint64_t thread); // on the main instance, after detaching
+	// `free()`s WCLAP memory, if the module exports `free` (otherwise it's leaked)
+	bool freeMemory(uint64_t pointer);
 
 	uint8_t * wasmMemory(uint64_t wasmP, uint64_t size) {
 		if (group.wtSharedMemory) {

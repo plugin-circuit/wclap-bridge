@@ -637,6 +637,13 @@ bool wclap_wasmtime::InstanceImpl::threadJoin(uint64_t thread) {
 	return callExport("wclap_thread_join", vals, 1) && vals[0].i32 == 0;
 }
 
+bool wclap_wasmtime::InstanceImpl::freeMemory(uint64_t pointer) {
+	const wasm_valkind_t p = is64() ? WASM_I64 : WASM_I32;
+	if (!hasFuncExport("free", {p}, {})) return false;
+	wasmtime_val_raw vals[1] = {pointerVal(is64(), pointer)};
+	return callExport("free", vals, 1);
+}
+
 void wclap_wasmtime::InstanceImpl::setWasmDeadline() {
 	if (timeLimitEpochs) {
 		wasmtime_context_set_epoch_deadline(wtContext, timeLimitEpochs);

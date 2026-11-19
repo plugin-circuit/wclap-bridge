@@ -90,6 +90,91 @@ struct Plugin {
 		.on_main_thread=clapPluginMethod<&Plugin::pluginOnMainThread>()
 	};
 
+	// ---- attached audio path (thread-attach shim): no locks, no allocation, no syscalls ----
+	// `process` (and an active params.flush) build their structures in this block of WCLAP memory. It's malloc'ed at
+	// activate (main thread) for the largest block and the plugin's actual ports and channels; on the audio thread it's
+	// only bump-allocated, by whichever of the two runs (never both, see `eventsInUse`), and never grown: a block whose
+	// buffers don't fit is skipped (silence, counted), events that don't fit are dropped (counted).
+	struct AudioArena {
+		Instance *instance = nullptr;
+		uint64_t base = 0, capacity = 0, used = 0;
+		bool overflow = false;
+
+		void reset() {
+			used = 0;
+			overflow = false;
+		}
+		Pointer<void> reserve(size_t length, size_t align) {
+			const uint64_t start = (used + align - 1)/align*align;
+			if (start + length > capacity) {
+				overflow = true;
+				return {0};
+			}
+			used = start + length;
+			return {Size(base + start)};
+		}
+		template<class T>
+		Pointer<T> array(size_t length) {
+			return reserve(length*sizeof(T), alignof(T)).template cast<T>();
+		}
+		template<class V>
+		Pointer<V> copyAcross(const V &v) {
+			auto ptr = reserve(sizeof(V), alignof(V)).template cast<V>();
+			if (ptr) instance->set(ptr, v);
+			return ptr;
+		}
+	};
+	AudioArena audioArena;
+	static constexpr uint64_t kAudioArenaEventBytes = 64*1024;
+	static constexpr uint32_t kAudioArenaMaxChannels = 1024; // per port, against nonsense port info
+
+	// Main thread (activate)
+	void countAudioChannels(bool isInput, uint64_t &ports, uint64_t &channels) {
+		auto scoped = module.arenaPool.scoped();
+		auto extId = scoped.writeString(CLAP_EXT_AUDIO_PORTS);
+		auto ext = mainThread->call(ptr[&wclap_plugin::get_extension], ptr, extId).template cast<const wclap_plugin_audio_ports>();
+		if (!ext) return;
+		const uint32_t count = mainThread->call(ext[&wclap_plugin_audio_ports::count], ptr, isInput);
+		for (uint32_t i = 0; i < count; ++i) {
+			auto infoPtr = scoped.reserveBlank<wclap_audio_port_info>();
+			++ports;
+			if (mainThread->call(ext[&wclap_plugin_audio_ports::get], ptr, i, isInput, infoPtr)) {
+				channels += std::min(mainThread->get(infoPtr).channel_count, kAudioArenaMaxChannels);
+			}
+		}
+	}
+	bool prepareAudioArena(uint32_t maxFrames) {
+		uint64_t ports = 0, channels = 0;
+		countAudioChannels(true, ports, channels);
+		countAudioChannels(false, ports, channels);
+		constexpr uint64_t align = 16; // slack per reservation
+		const uint64_t bytes = 4*(sizeof(wclap_process) + align) // process, in/out event lists, transport
+			+ ports*(sizeof(wclap_audio_buffer) + 2*align) // plus a 32- and a 64-bit channel-pointer array each
+			+ channels*(sizeof(Pointer<float>) + sizeof(Pointer<double>) + uint64_t(maxFrames)*(sizeof(float) + sizeof(double)) + 2*align)
+			+ kAudioArenaEventBytes;
+		audioArena.instance = audioThread;
+		if (bytes <= audioArena.capacity) return true;
+		freeAudioArena();
+		uint64_t base;
+		if constexpr (WCLAP_BRIDGE_IS64) {
+			base = mainThread->malloc64(bytes).wasmPointer;
+		} else {
+			base = mainThread->malloc32(uint32_t(bytes)).wasmPointer;
+		}
+		if (!base) return false;
+		audioArena.base = base;
+		audioArena.capacity = bytes;
+		audioArena.reset();
+		return true;
+	}
+	void freeAudioArena() {
+		if (audioArena.base) {
+			if (auto *impl = module.instanceGroup->implFor(mainThread)) impl->freeMemory(audioArena.base);
+		}
+		audioArena.base = audioArena.capacity = 0;
+		audioArena.reset();
+	}
+
 	// Host methods
 	// Guards the event lists below. Not used by an attached plugin (thread-attach shim): its event lists are only
 	// touched inside `process` and `params.flush`, which CLAP never runs at once; `eventsInUse` checks that without
@@ -111,13 +196,26 @@ struct Plugin {
 		if (index < inputEvents.size()) return inputEvents[index];
 		return {0};
 	}
-	void tryCopyInputEvent(MemoryArenaScope &scope, const clap_event_header *event) {
+	// `Scope` is a `MemoryArenaScope`, or an `AudioArena` (attached audio path: an event that doesn't fit, in the arena or
+	// in `inputEvents`' reserved capacity, is dropped instead of allocating)
+	template<class Scope>
+	void tryCopyInputEvent(Scope &scope, const clap_event_header *event) {
 		if (event->space_id != CLAP_CORE_EVENT_SPACE_ID) return;
+		if constexpr (std::is_same_v<Scope, AudioArena>) {
+			if (inputEvents.size() >= inputEvents.capacity()) {
+				wclap_bridge::audioDroppedEvents.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+		}
+		auto dropped = [&]() {
+			wclap_bridge::audioDroppedEvents.fetch_add(1, std::memory_order_relaxed);
+		};
 		if (event->type <= 4 || (event->type >= 7 && event->type <= 10) || event->type == 12) {
 			// clap_event_note, clap_event_note_expression, clap_event_param_gesture, clap_event_transport, clap_event_midi or clap_event_midi2
-			auto bytes = scope.reserve(event->size, 8).cast<unsigned char>();
+			auto bytes = scope.reserve(event->size, 8).template cast<unsigned char>();
+			if (!bytes) return dropped();
 			audioThread->setArray(bytes, (unsigned char *)event, event->size);
-			inputEvents.push_back(bytes.cast<const wclap_event_header>());
+			inputEvents.push_back(bytes.template cast<const wclap_event_header>());
 		} else if (event->type == 5 || event->type == 6) {
 			// Treat `wclap_event_param_mod` as `wclap_event_param_value`, since they're identical aside from the `value`/`amount` field name
 			// only the value/amount field names differ (for clarity)
@@ -134,11 +232,13 @@ struct Plugin {
 				.value=valueEvent.value
 			};
 			Pointer<wclap_event_param_value> wValueEventPtr = scope.copyAcross(wValueEvent);
+			if (!wValueEventPtr) return dropped();
 			inputEvents.push_back(wValueEventPtr.cast<const wclap_event_header>());
 		} else if (event->type == 11) {
 			auto *sysex = (clap_event_midi_sysex *)event;
 			auto size = sysex->size;
-			auto wBuffer = scope.array<uint8_t>(size);
+			auto wBuffer = scope.template array<uint8_t>(size);
+			if (!wBuffer && size) return dropped();
 			audioThread->setArray(wBuffer, sysex->buffer, size);
 			wclap_event_midi_sysex wSysex{
 				.header=*(wclap_event_header *)event,
@@ -147,6 +247,7 @@ struct Plugin {
 				.size=size
 			};
 			Pointer<wclap_event_midi_sysex> wSysexPtr = scope.copyAcross(wSysex);
+			if (!wSysexPtr) return dropped();
 			inputEvents.push_back(wSysexPtr.cast<const wclap_event_header>());
 		}
 	}
@@ -313,6 +414,7 @@ private:
 		if (audioAttached) { // the audio thread is done with the plugin: end it first, as a real thread would
 			module.detachAudioInstance(audioThread, audioAttachment);
 			audioAttached = false;
+			freeAudioArena();
 		}
 		mainThread->call(ptr[&wclap_plugin::destroy], ptr);
 		destroyCalled = true;
@@ -322,12 +424,7 @@ private:
 	bool pluginActivate(double sRate, uint32_t minFrames, uint32_t maxFrames) {
 		activeSampleRate = sRate > 0 ? sRate : 48000;
 		if (!maybeAudioThread) concealer.prepare(kConcealChannels, activeSampleRate); // allocates: main thread
-		if (audioAttached) {
-			// `process` copies its buffers into this arena. Grow it now if a block may not fit: growing mid-block
-			// mallocs through the main instance, which would make the audio thread wait for it after all.
-			auto scoped = arena->scoped();
-			scoped.reserve(size_t(maxFrames)*sizeof(double)*2*kArenaChannels + 64*1024, 16);
-		}
+		if (audioAttached && !prepareAudioArena(maxFrames)) return false;
 		const bool ok = audioThread->call(ptr[&wclap_plugin::activate], ptr, sRate, minFrames, maxFrames);
 		active.store(ok, std::memory_order_relaxed);
 		return ok;
@@ -354,7 +451,6 @@ private:
 	// Continues the output through skipped blocks instead of cutting to silence (prepared in activate)
 	wclap_bridge::DropoutConcealer concealer;
 	static constexpr uint32_t kConcealChannels = 32; // output channels over all ports; more are silenced
-	static constexpr uint32_t kArenaChannels = 8; // channels (inputs and outputs each) the arena is sized for at activate
 	bool concealing() const {
 		return !maybeAudioThread && concealer.maxChannels() > 0 && wclap_bridge::concealDropouts.load(std::memory_order_relaxed);
 	}
@@ -397,21 +493,9 @@ private:
 		// it (a short call, or a long one: a preset load, an offline render), the audio thread spins for at most
 		// audioWaitRatio of this block's duration, then skips the block instead of waiting. The event list's lock is
 		// only tried, so the order against the main thread (events, then instance) can't deadlock.
+		if (audioAttached) return processAttached(process);
 		std::unique_lock<wclap_bridge::RecursiveSpinMutex> instanceLock;
 		std::unique_lock<std::recursive_mutex> eventsLock{hostEventsMutex, std::defer_lock};
-		if (audioAttached) {
-			// No lock: a params.flush at the same time breaks CLAP's rules. Never wait for it: skip the block.
-			if (eventsInUse.exchange(true, std::memory_order_acquire)) {
-				skipBlock(process);
-				return CLAP_PROCESS_CONTINUE;
-			}
-		}
-		struct EventsRelease {
-			std::atomic<bool> *flag;
-			~EventsRelease() {
-				if (flag) flag->store(false, std::memory_order_release);
-			}
-		} eventsRelease{audioAttached ? &eventsInUse : nullptr};
 		if (!maybeAudioThread) {
 			auto *mutex = module.instanceGroup->singleThreadMutex();
 			const double ratio = std::clamp(double(wclap_bridge::audioWaitRatio.load(std::memory_order_relaxed)), 0.0, 0.9);
@@ -434,7 +518,7 @@ private:
 		module.setPlugin(outEvents, pluginListIndex);
 
 		// Input/output events
-		if (!eventsLock.owns_lock() && !audioAttached) eventsLock.lock(); // with shared memory: the host never flushes while processing
+		if (!eventsLock.owns_lock()) eventsLock.lock(); // with shared memory: the host never flushes while processing
 		inputEvents.resize(0);
 		// events of skipped blocks first (time 0, so the list stays sorted)
 		for (size_t offset = 0; offset < carriedSize;) {
@@ -508,8 +592,7 @@ private:
 
 		// Ready - copy the process structure across and call
 		auto processPtr = scoped.copyAcross(wProcess);
-		// Attached: the audio instance, which no other thread calls. Otherwise (no shim) the main instance, as before.
-		auto resultCode = (audioAttached ? audioThread : mainThread)->call(ptr[&wclap_plugin::process], ptr, processPtr);
+		auto resultCode = mainThread->call(ptr[&wclap_plugin::process], ptr, processPtr);
 
 		// Events cleanup
 		hostOutputEvents = nullptr;
@@ -547,6 +630,121 @@ private:
 		
 		return resultCode;
 	}
+	// Attached plugin: its own audio instance and arena. No locks (beyond nothing: `eventsInUse` is only exchanged), no
+	// allocation, no syscalls.
+	clap_process_status processAttached(const clap_process *process) {
+		if (eventsInUse.exchange(true, std::memory_order_acquire)) { // a params.flush at the same time: CLAP forbids it
+			skipBlock(process);
+			return CLAP_PROCESS_CONTINUE;
+		}
+		struct EventsRelease {
+			std::atomic<bool> &flag;
+			~EventsRelease() {
+				flag.store(false, std::memory_order_release);
+			}
+		} eventsRelease{eventsInUse};
+
+		auto &scoped = audioArena;
+		scoped.reset();
+		auto inEvents = scoped.copyAcross(module.inputEventsTemplate);
+		auto outEvents = scoped.copyAcross(module.outputEventsTemplate);
+		wclap_process wProcess{
+			.steady_time=process->steady_time,
+			.frames_count=process->frames_count,
+			.transport={0},
+			.audio_inputs={0},
+			.audio_outputs={0},
+			.audio_inputs_count=process->audio_inputs_count,
+			.audio_outputs_count=process->audio_outputs_count,
+			.in_events=inEvents,
+			.out_events=outEvents
+		};
+		if (process->transport) {
+			wProcess.transport = scoped.copyAcross(*(wclap_event_transport *)process->transport);
+		}
+		// Audio buffers: everything is reserved before anything is written, so nothing is written through a failed
+		// reservation
+		auto translateBuffer = [&](const clap_audio_buffer &buffer, Pointer<const wclap_audio_buffer> wBufferPtr){
+			wclap_audio_buffer wBuffer{
+				.data32={0},
+				.data64={0},
+				.channel_count=buffer.channel_count,
+				.latency=buffer.latency,
+				.constant_mask=buffer.constant_mask
+			};
+			if (buffer.data32) wBuffer.data32 = scoped.template array<Pointer<float>>(wBuffer.channel_count);
+			if (buffer.data64) wBuffer.data64 = scoped.template array<Pointer<double>>(wBuffer.channel_count);
+			for (uint32_t c = 0; c < wBuffer.channel_count && !scoped.overflow; ++c) {
+				if (buffer.data32) {
+					auto array = scoped.template array<float>(wProcess.frames_count);
+					if (scoped.overflow) break;
+					audioThread->setArray(array, buffer.data32[c], wProcess.frames_count);
+					audioThread->set(wBuffer.data32, array, c);
+				}
+				if (buffer.data64) {
+					auto array = scoped.template array<double>(wProcess.frames_count);
+					if (scoped.overflow) break;
+					audioThread->setArray(array, buffer.data64[c], wProcess.frames_count);
+					audioThread->set(wBuffer.data64, array, c);
+				}
+			}
+			if (!scoped.overflow) audioThread->set(wBufferPtr.template cast<wclap_audio_buffer>(), wBuffer);
+		};
+		wProcess.audio_inputs = scoped.template array<const wclap_audio_buffer>(wProcess.audio_inputs_count);
+		wProcess.audio_outputs = scoped.template array<wclap_audio_buffer>(wProcess.audio_outputs_count);
+		for (uint32_t portIndex = 0; portIndex < wProcess.audio_inputs_count && !scoped.overflow; ++portIndex) {
+			translateBuffer(process->audio_inputs[portIndex], wProcess.audio_inputs + portIndex);
+		}
+		for (uint32_t portIndex = 0; portIndex < wProcess.audio_outputs_count && !scoped.overflow; ++portIndex) {
+			translateBuffer(process->audio_outputs[portIndex], wProcess.audio_outputs + portIndex);
+		}
+		auto processPtr = scoped.copyAcross(wProcess);
+		if (scoped.overflow) { // bigger than activate said (more frames, ports or channels): never grow here
+			skipBlock(process);
+			return CLAP_PROCESS_CONTINUE;
+		}
+		module.setPlugin(inEvents, pluginListIndex);
+		module.setPlugin(outEvents, pluginListIndex);
+
+		// Input events last: what doesn't fit is dropped, and the block still runs
+		inputEvents.resize(0); // shrinking: no allocation
+		for (size_t offset = 0; offset < carriedSize;) { // events of skipped blocks first (time 0)
+			auto *event = reinterpret_cast<const clap_event_header *>(carriedEvents.data() + offset);
+			tryCopyInputEvent(scoped, event);
+			offset += (event->size + 7) & ~size_t(7);
+		}
+		carriedSize = 0;
+		auto *eventsIn = process->in_events;
+		const uint32_t count = eventsIn->size(eventsIn);
+		for (uint32_t i = 0; i < count; ++i) {
+			tryCopyInputEvent(scoped, eventsIn->get(eventsIn, i));
+		}
+		hostOutputEvents = process->out_events;
+
+		auto resultCode = audioThread->call(ptr[&wclap_plugin::process], ptr, processPtr);
+
+		hostOutputEvents = nullptr;
+		for (uint32_t portIndex = 0; portIndex < wProcess.audio_outputs_count; ++portIndex) {
+			auto &buffer = process->audio_outputs[portIndex];
+			auto wBuffer = audioThread->get(wProcess.audio_outputs, portIndex);
+			if (buffer.data32) {
+				for (uint32_t c = 0; c < buffer.channel_count; ++c) {
+					Pointer<float> channelPtr = audioThread->get(wBuffer.data32, c);
+					audioThread->getArray(channelPtr, buffer.data32[c], wProcess.frames_count);
+					checkBuffers(buffer.data32[c], wProcess.frames_count);
+				}
+			}
+			if (buffer.data64) {
+				for (uint32_t c = 0; c < buffer.channel_count; ++c) {
+					Pointer<double> channelPtr = audioThread->get(wBuffer.data64, c);
+					audioThread->getArray(channelPtr, buffer.data64[c], wProcess.frames_count);
+					checkBuffers(buffer.data64[c], wProcess.frames_count);
+				}
+			}
+		}
+		return resultCode;
+	}
+
 	template<class S>
 	void checkBuffers(S *buffer, size_t length) {
 		static constexpr S limit = 100;
@@ -1165,9 +1363,14 @@ private:
 			wclap_bridge::audioSkippedFlushes.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		auto scoped = arena->scoped();
+		auto &scoped = audioArena;
+		scoped.reset();
 		auto inEvents = scoped.copyAcross(module.inputEventsTemplate);
 		auto outEvents = scoped.copyAcross(module.outputEventsTemplate);
+		if (scoped.overflow) { // only if activate failed to reserve it, which fails activation
+			eventsInUse.store(false, std::memory_order_release);
+			return;
+		}
 		module.setPlugin(inEvents, pluginListIndex);
 		module.setPlugin(outEvents, pluginListIndex);
 		inputEvents.resize(0);
