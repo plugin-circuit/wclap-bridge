@@ -262,6 +262,7 @@ struct WclapModule : public WclapModuleBase {
 		spawnCapture = nullptr;
 		if (!prepared || !capture.used) return false;
 		if (!audioImpl->threadAttach(capture.startArg)) return false;
+		audioImpl->exclusiveCaller = true; // see its declaration for the invariant
 		attachment = {.thread=thread, .startArg=capture.startArg, .tid=capture.tid};
 		return true;
 	}

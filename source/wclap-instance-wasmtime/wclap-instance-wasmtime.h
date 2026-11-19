@@ -446,6 +446,12 @@ struct InstanceImpl {
 	// has to be recursive in case a WCLAP function calls out to a host which then calls a WCLAP function etc.
 	// A spin lock: in single-threaded mode the audio thread shares it and may only try (realtime-lock.h).
 	wclap_bridge::RecursiveSpinMutex callMutex;
+	// Set for a plugin's attached audio instance (thread-attach shim). Invariant: only that plugin calls it, and CLAP
+	// never makes two of those calls at once: activate/deactivate (main thread, not processing), start/stop_processing,
+	// process, reset (audio thread), params.flush (audio thread while active, main thread while not), attach/detach
+	// (main thread, at create/destroy). So `wtCall` skips `callMutex`: no atomic read-modify-write, and no first-use
+	// `thread_local` (dyld mallocs it) on the audio thread.
+	bool exclusiveCaller = false;
 
 	// Delete these (in reverse order) if they're defined
 	wasmtime_store_t *wtStore = nullptr;
@@ -538,7 +544,8 @@ struct InstanceImpl {
 	}
 
 	void wtCall(uint64_t fnP, wasmtime_val_raw *argsAndResults, size_t argN) {
-		std::lock_guard<wclap_bridge::RecursiveSpinMutex> lock(callMutex);
+		std::unique_lock<wclap_bridge::RecursiveSpinMutex> lock(callMutex, std::defer_lock);
+		if (!exclusiveCaller) lock.lock();
 		if (group.hasError()) {
 			if (argN > 0) argsAndResults[0].i64 = 0; // returns 0
 			return;
