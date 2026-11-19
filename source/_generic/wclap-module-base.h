@@ -50,6 +50,19 @@ struct WclapModuleBase {
 		return true;
 	}
 	
+	// Threaded WCLAPs that export the thread-attach shim get an audio instance set up as a thread of their own, so
+	// `process` never waits for the main instance (see `wclap-module.h`)
+	bool hasAttachShim = false;
+	struct AudioAttachment {
+		uint64_t thread = 0; // the module's `pthread_t`
+		uint64_t startArg = 0; // what `wasi:thread-spawn` was given
+		int32_t tid = 0; // the thread ID we returned for it
+	};
+	// Main thread. Registers host functions on `audio` and makes it a (prepared, not running) thread of the module.
+	virtual bool attachAudioInstance(Instance *audio, AudioAttachment &attachment) = 0;
+	// Main thread, when no one calls `audio` any more. Exits that thread and joins it.
+	virtual void detachAudioInstance(Instance *audio, const AudioAttachment &attachment) = 0;
+
 	clap_version clapVersion = {0, 0, 0};
 	Pointer<const wclap_plugin_entry> entryPtr;
 

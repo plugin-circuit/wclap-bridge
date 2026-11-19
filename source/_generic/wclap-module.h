@@ -55,6 +55,10 @@ struct WclapModule : public WclapModuleBase {
 			setError("clap_entry::init() returned false");
 			return;
 		}
+
+		if (auto *impl = instanceGroup->implFor(mainThread.get())) {
+			hasAttachShim = impl->hasThreadAttachShim(attachAbiVersion);
+		}
 		
 		hasError = false;
 	}
@@ -215,12 +219,74 @@ struct WclapModule : public WclapModuleBase {
 		return true;
 	}
 
+	//---- Audio-instance attach ----
+	// A threaded WCLAP may export this shim (ABI 1), so the host can make its audio instance a thread of the module
+	// without starting one:
+	//   wclap_thread_abi_version() -> i32          returns 1
+	//   wclap_thread_prepare(stack_size) -> ptr    `pthread_create()`s a thread with a trivial start routine and
+	//                                              returns its `pthread_t`. We capture its `wasi:thread-spawn` (record
+	//                                              the start argument, return a fresh thread ID, start nothing).
+	//   wclap_thread_attach(start_arg)             the first half of wasi-libc's `wasi_thread_start`: sets
+	//                                              `__stack_pointer` and `__tls_base` on the instance that calls it
+	//   wclap_thread_join(ptr) -> i32              `pthread_join()`
+	// plus wasi-libc's own `wasi_thread_start(tid, start_arg)`, which detaches: runs the trivial routine, then
+	// `pthread_exit()` (TLS destructors, leaves the thread list). The audio instance then has its own stack, TLS,
+	// `pthread_self()` and thread ID, and its own host functions, and needs nothing from the main instance.
+	static constexpr int32_t attachAbiVersion = 1;
+	static constexpr uint64_t audioStackSize = 1024*1024; // wasi-libc's default is the main stack size (64 KiB)
+
+	struct SpawnCapture {
+		bool used = false;
+		uint64_t startArg = 0;
+		int32_t tid = 0;
+	};
+	// Set only while this OS thread calls `wclap_thread_prepare()`, whose `thread-spawn` runs on the same OS thread
+	static inline thread_local SpawnCapture *spawnCapture = nullptr;
+	// Captured threads get IDs from the top half of wasi-threads' range [1, 2^29), apart from spawned threads (which
+	// use small `threads` indices). Never reused.
+	std::atomic<int32_t> nextCapturedTid{0x10000000};
+
+	bool attachAudioInstance(Instance *audio, AudioAttachment &attachment) override {
+		if (!hasAttachShim || hasError) return false;
+		auto *mainImpl = instanceGroup->implFor(mainThread.get());
+		auto *audioImpl = instanceGroup->implFor(audio);
+		if (!mainImpl || !audioImpl) return false;
+		{
+			auto locked = threadLock(); // as for spawned threads: the templates' function indices are checked/written
+			if (!addHostFunctions(audio)) return false;
+		}
+		SpawnCapture capture;
+		spawnCapture = &capture;
+		uint64_t thread = 0;
+		const bool prepared = mainImpl->threadPrepare(audioStackSize, thread);
+		spawnCapture = nullptr;
+		if (!prepared || !capture.used) return false;
+		if (!audioImpl->threadAttach(capture.startArg)) return false;
+		attachment = {.thread=thread, .startArg=capture.startArg, .tid=capture.tid};
+		return true;
+	}
+	void detachAudioInstance(Instance *audio, const AudioAttachment &attachment) override {
+		auto *mainImpl = instanceGroup->implFor(mainThread.get());
+		auto *audioImpl = instanceGroup->implFor(audio);
+		if (!mainImpl || !audioImpl) return;
+		// If either traps the module is failed anyway, and every later call (the join too) returns at once
+		if (!audioImpl->threadDetach(attachment.tid, attachment.startArg)) return;
+		mainImpl->threadJoin(attachment.thread);
+	}
+
 	static int32_t staticWasiThreadSpawn(void *context, uint64_t threadArg) {
 		auto *module = (WclapModule *)context;
 		return module->wasiThreadSpawn(threadArg);
 	}
 	int32_t wasiThreadSpawn(uint64_t threadArg) {
 		if (hasError) return -1;
+
+		if (spawnCapture && !spawnCapture->used) { // `wclap_thread_prepare()`: don't start anything
+			spawnCapture->used = true;
+			spawnCapture->startArg = threadArg;
+			spawnCapture->tid = nextCapturedTid.fetch_add(1);
+			return spawnCapture->tid;
+		}
 
 		auto locked = threadLock();
 

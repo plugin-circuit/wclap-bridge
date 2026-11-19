@@ -26,6 +26,10 @@ struct Plugin {
 	MemoryArenaPtr arena; // this holds the `wclap_host` (and anything else we need) for the lifetime of the plugin, and is also used by audio-thread methods
 	std::unique_ptr<Instance> maybeAudioThread;
 	Instance *audioThread; // either our dedicated audio thread, or the main (single) thread again
+	// Threaded WCLAP with the thread-attach shim: `audioThread` is set up as a thread of the module (own stack, TLS,
+	// host functions), and runs `process` too, so the audio thread never waits for the main instance
+	bool audioAttached = false;
+	WclapModuleBase::AudioAttachment audioAttachment;
 	uint32_t pluginListIndex;
 	std::atomic<bool> destroyCalled = false;
 
@@ -55,6 +59,9 @@ struct Plugin {
 		// Address using its index in the plugin list (where it's retained)
 		pluginListIndex = module.pluginList.retain(this);
 		module.setPlugin(hostPtr, pluginListIndex);
+		if (maybeAudioThread && module.hasAttachShim) {
+			audioAttached = module.attachAudioInstance(maybeAudioThread.get(), audioAttachment);
+		}
 
 		clapPlugin.desc = desc;
 		inputEvents.reserve(1024);
@@ -295,6 +302,10 @@ private:
 		return true;
 	}
 	void pluginDestroy() {
+		if (audioAttached) { // the audio thread is done with the plugin: end it first, as a real thread would
+			module.detachAudioInstance(audioThread, audioAttachment);
+			audioAttached = false;
+		}
 		mainThread->call(ptr[&wclap_plugin::destroy], ptr);
 		destroyCalled = true;
 		module.pluginList.release(pluginListIndex);
@@ -302,6 +313,12 @@ private:
 	bool pluginActivate(double sRate, uint32_t minFrames, uint32_t maxFrames) {
 		activeSampleRate = sRate > 0 ? sRate : 48000;
 		if (!maybeAudioThread) concealer.prepare(kConcealChannels, activeSampleRate); // allocates: main thread
+		if (audioAttached) {
+			// `process` copies its buffers into this arena. Grow it now if a block may not fit: growing mid-block
+			// mallocs through the main instance, which would make the audio thread wait for it after all.
+			auto scoped = arena->scoped();
+			scoped.reserve(size_t(maxFrames)*sizeof(double)*2*kArenaChannels + 64*1024, 16);
+		}
 		return audioThread->call(ptr[&wclap_plugin::activate], ptr, sRate, minFrames, maxFrames);
 	}
 	void pluginDeactivate() {
@@ -325,6 +342,7 @@ private:
 	// Continues the output through skipped blocks instead of cutting to silence (prepared in activate)
 	wclap_bridge::DropoutConcealer concealer;
 	static constexpr uint32_t kConcealChannels = 32; // output channels over all ports; more are silenced
+	static constexpr uint32_t kArenaChannels = 8; // channels (inputs and outputs each) the arena is sized for at activate
 	bool concealing() const {
 		return !maybeAudioThread && concealer.maxChannels() > 0 && wclap_bridge::concealDropouts.load(std::memory_order_relaxed);
 	}
@@ -465,7 +483,8 @@ private:
 
 		// Ready - copy the process structure across and call
 		auto processPtr = scoped.copyAcross(wProcess);
-		auto resultCode = mainThread->call(ptr[&wclap_plugin::process], ptr, processPtr);
+		// Attached: the audio instance, which no other thread calls. Otherwise (no shim) the main instance, as before.
+		auto resultCode = (audioAttached ? audioThread : mainThread)->call(ptr[&wclap_plugin::process], ptr, processPtr);
 
 		// Events cleanup
 		hostOutputEvents = nullptr;

@@ -13,7 +13,9 @@
 #include <iostream>
 #include <mutex>
 #include <shared_mutex>
+#include <initializer_list>
 #include <type_traits>
+#include <utility>
 #include <string>
 #include <cstring>
 #include <filesystem>
@@ -404,7 +406,34 @@ struct InstanceGroup {
 	std::unique_lock<std::recursive_mutex> lock() const {
 		return std::unique_lock<std::recursive_mutex>{groupMutex};
 	}
+
+	bool isShared() const {
+		return wtSharedMemory != nullptr;
+	}
+	// The implementation behind a `wclap::Instance` (its `handle`), for calls the generic API doesn't have (calling
+	// exports by name). Main thread only: it takes the group lock.
+	InstanceImpl * implFor(const void *handle) const {
+		auto groupLock = lock();
+		for (auto &entry : impls) {
+			if (entry.first == handle) return entry.second;
+		}
+		return nullptr;
+	}
+	void addImpl(const void *handle, InstanceImpl *impl) {
+		auto groupLock = lock();
+		impls.emplace_back(handle, impl);
+	}
+	void removeImpl(InstanceImpl *impl) {
+		auto groupLock = lock();
+		for (size_t i = 0; i < impls.size(); ++i) {
+			if (impls[i].second == impl) {
+				impls.erase(impls.begin() + i);
+				return;
+			}
+		}
+	}
 private:
+	std::vector<std::pair<const void *, InstanceImpl *>> impls;
 	mutable std::recursive_mutex groupMutex;
 	bool wasm64 = false;
 };
@@ -431,10 +460,12 @@ struct InstanceImpl {
 
 	InstanceImpl(void *handle, InstanceGroup &group) : handle(handle), group(group) {
 		if (!group.wtSharedMemory) group.singleThreadImpl = this;
+		group.addImpl(handle, this);
 		if (!setup()) return;
 	}
 	InstanceImpl(const InstanceImpl &other) = delete;
 	~InstanceImpl() {
+		group.removeImpl(this);
 		if (group.singleThreadImpl == this) group.singleThreadImpl = nullptr;
 		if (wtLinker) wasmtime_linker_delete(wtLinker);
 		if (wtStore) wasmtime_store_delete(wtStore);
@@ -477,6 +508,21 @@ struct InstanceImpl {
 	bool updateClapEntry();
 	
 	uint64_t wtMalloc(size_t bytes);
+
+	// Whether this instance exports a function with exactly these parameter and result types
+	bool hasFuncExport(const char *name, std::initializer_list<wasm_valkind_t> params, std::initializer_list<wasm_valkind_t> results);
+	// Calls an exported function by name (not through the function table). `argsAndResults` holds the arguments, and
+	// receives the results: its length is the larger of the two counts. False if the export is missing or it trapped
+	// (which marks the whole group failed, as any other call does).
+	bool callExport(const char *name, wasmtime_val_raw *argsAndResults, size_t argsAndResultsLength);
+
+	// Thread-attach shim (threaded WCLAPs only, see `_generic/wclap-module.h`). Pointers are 32- or 64-bit as the
+	// module is; they're passed as `uint64_t` here.
+	bool hasThreadAttachShim(int32_t abiVersion);
+	bool threadPrepare(uint64_t stackSize, uint64_t &thread); // on the main instance
+	bool threadAttach(uint64_t startArg); // on the instance that becomes the thread
+	bool threadDetach(int32_t tid, uint64_t startArg); // on that instance: runs `wasi_thread_start`, which exits the thread
+	bool threadJoin(uint64_t thread); // on the main instance, after detaching
 
 	uint8_t * wasmMemory(uint64_t wasmP, uint64_t size) {
 		if (group.wtSharedMemory) {

@@ -546,6 +546,97 @@ uint64_t wclap_wasmtime::InstanceImpl::wtMalloc(size_t bytes) {
 	}
 }
 
+bool wclap_wasmtime::InstanceImpl::hasFuncExport(const char *name, std::initializer_list<wasm_valkind_t> params, std::initializer_list<wasm_valkind_t> results) {
+	std::lock_guard<wclap_bridge::RecursiveSpinMutex> lock(callMutex);
+	wasmtime_extern_t item;
+	if (!wasmtime_instance_export_get(wtContext, &wtInstance, name, std::strlen(name), &item)) return false;
+	bool matches = false;
+	if (item.kind == WASMTIME_EXTERN_FUNC) {
+		wasm_functype_t *type = wasmtime_func_type(wtContext, &item.of.func);
+		auto sameKinds = [](const wasm_valtype_vec_t *vec, std::initializer_list<wasm_valkind_t> kinds) {
+			if (vec->size != kinds.size()) return false;
+			size_t i = 0;
+			for (auto kind : kinds) {
+				if (wasm_valtype_kind(vec->data[i++]) != kind) return false;
+			}
+			return true;
+		};
+		matches = sameKinds(wasm_functype_params(type), params) && sameKinds(wasm_functype_results(type), results);
+		wasm_functype_delete(type);
+	}
+	wasmtime_extern_delete(&item);
+	return matches;
+}
+
+bool wclap_wasmtime::InstanceImpl::callExport(const char *name, wasmtime_val_raw *argsAndResults, size_t argsAndResultsLength) {
+	std::lock_guard<wclap_bridge::RecursiveSpinMutex> lock(callMutex);
+	if (group.hasError()) return false;
+	wasmtime_extern_t item;
+	if (!wasmtime_instance_export_get(wtContext, &wtInstance, name, std::strlen(name), &item)) return false;
+	if (item.kind != WASMTIME_EXTERN_FUNC) {
+		wasmtime_extern_delete(&item);
+		return false;
+	}
+	setWasmDeadline();
+	wasm_trap_t *trap = nullptr;
+	auto *error = wasmtime_func_call_unchecked(wtContext, &item.of.func, argsAndResults, argsAndResultsLength, &trap);
+	wasmtime_extern_delete(&item);
+	if (error) {
+		group.setError(error);
+		return false;
+	}
+	if (trap) {
+		group.setError(trap, "WCLAP thread-attach call timeout", "WCLAP thread-attach call threw (trapped)");
+		return false;
+	}
+	return true;
+}
+
+namespace {
+	wasmtime_val_raw pointerVal(bool is64, uint64_t p) {
+		wasmtime_val_raw v = {};
+		if (is64) {
+			v.i64 = int64_t(p);
+		} else {
+			v.i32 = int32_t(uint32_t(p));
+		}
+		return v;
+	}
+}
+
+bool wclap_wasmtime::InstanceImpl::hasThreadAttachShim(int32_t abiVersion) {
+	if (!group.wtSharedMemory) return false;
+	const wasm_valkind_t p = is64() ? WASM_I64 : WASM_I32;
+	if (!hasFuncExport("wclap_thread_abi_version", {}, {WASM_I32})) return false;
+	if (!hasFuncExport("wclap_thread_prepare", {p}, {p})) return false;
+	if (!hasFuncExport("wclap_thread_attach", {p}, {})) return false;
+	if (!hasFuncExport("wclap_thread_join", {p}, {WASM_I32})) return false;
+	if (!hasFuncExport("wasi_thread_start", {WASM_I32, p}, {})) return false;
+	wasmtime_val_raw vals[1] = {};
+	if (!callExport("wclap_thread_abi_version", vals, 1)) return false;
+	return vals[0].i32 == abiVersion;
+}
+bool wclap_wasmtime::InstanceImpl::threadPrepare(uint64_t stackSize, uint64_t &thread) {
+	wasmtime_val_raw vals[1] = {pointerVal(is64(), stackSize)};
+	if (!callExport("wclap_thread_prepare", vals, 1)) return false;
+	thread = is64() ? uint64_t(vals[0].i64) : uint64_t(uint32_t(vals[0].i32));
+	return thread != 0;
+}
+bool wclap_wasmtime::InstanceImpl::threadAttach(uint64_t startArg) {
+	wasmtime_val_raw vals[1] = {pointerVal(is64(), startArg)};
+	return callExport("wclap_thread_attach", vals, 1);
+}
+bool wclap_wasmtime::InstanceImpl::threadDetach(int32_t tid, uint64_t startArg) {
+	wasmtime_val_raw vals[2] = {};
+	vals[0].i32 = tid;
+	vals[1] = pointerVal(is64(), startArg);
+	return callExport("wasi_thread_start", vals, 2);
+}
+bool wclap_wasmtime::InstanceImpl::threadJoin(uint64_t thread) {
+	wasmtime_val_raw vals[1] = {pointerVal(is64(), thread)};
+	return callExport("wclap_thread_join", vals, 1) && vals[0].i32 == 0;
+}
+
 void wclap_wasmtime::InstanceImpl::setWasmDeadline() {
 	if (timeLimitEpochs) {
 		wasmtime_context_set_epoch_deadline(wtContext, timeLimitEpochs);
