@@ -1,0 +1,3 @@
+# Wasmtime's per-thread state, created on the first Wasm call on each OS thread (dyld allocates the thread-local):
+# once per audio thread, in start_processing if the host calls it on that thread. Everything else is reported.
+call-stack-contains:wasmtime::runtime::vm::traphandlers::tls

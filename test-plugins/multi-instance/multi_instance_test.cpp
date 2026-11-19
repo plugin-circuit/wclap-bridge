@@ -22,6 +22,23 @@
 
 using clock_type = std::chrono::steady_clock;
 
+// Built with -fsanitize=realtime (Homebrew clang): process() runs in a real-time context, and RealtimeSanitizer reports
+// every allocation, lock, or blocking call it makes (RTSAN_OPTIONS=halt_on_error=false to see them all)
+#if defined(__has_feature)
+#	if __has_feature(realtime_sanitizer)
+#		define RT_NONBLOCKING [[clang::nonblocking]]
+#	endif
+#endif
+#ifndef RT_NONBLOCKING
+#	define RT_NONBLOCKING
+#endif
+static clap_process_status rtProcess(const clap_plugin_t *plugin, const clap_process_t *process) RT_NONBLOCKING {
+	return plugin->process(plugin, process);
+}
+static bool rtStartProcessing(const clap_plugin_t *plugin) RT_NONBLOCKING {
+	return plugin->start_processing(plugin);
+}
+
 namespace {
 size_t rssBytes() {
 	mach_task_basic_info info;
@@ -56,7 +73,7 @@ struct Instance {
 	const clap_plugin_t *plugin = nullptr;
 	const clap_plugin_state_t *state = nullptr;
 	std::thread audio;
-	std::atomic<double> worstMs{0};
+	std::atomic<double> worstMs{0}, firstMs{0}, startMs{0};
 	std::atomic<int> blocks{0}, late{0};
 };
 } // namespace
@@ -70,6 +87,10 @@ int main(int argc, char **argv) {
 	int instances = 8, cycles = 5;
 	double seconds = 2;
 	uint32_t frames = 128;
+	bool startOnMain = false; // start_processing from the main thread: the first process() is the thread's first Wasm call
+	for (int i = 3; i < argc; ++i) {
+		if (std::string(argv[i]) == "--start-on-main") startOnMain = true;
+	}
 	for (int i = 3; i + 1 < argc; i += 2) {
 		const std::string a = argv[i];
 		if (a == "--instances") instances = std::atoi(argv[i + 1]);
@@ -110,6 +131,9 @@ int main(int argc, char **argv) {
 		}
 		const double createMs = std::chrono::duration<double, std::milli>(clock_type::now() - c0).count();
 
+		if (startOnMain) {
+			for (auto &p : plugins) p.plugin->start_processing(p.plugin);
+		}
 		std::atomic<bool> running{true};
 		for (size_t index = 0; index < plugins.size(); ++index) {
 			auto &p = plugins[index];
@@ -122,7 +146,9 @@ int main(int argc, char **argv) {
 				events.list.reserve(4);
 				clap_event_note_t note{};
 				clap_event_param_value_t param{};
-				p.plugin->start_processing(p.plugin);
+				const auto s0 = clock_type::now();
+				if (!startOnMain) rtStartProcessing(p.plugin);
+				p.startMs = std::chrono::duration<double, std::milli>(clock_type::now() - s0).count();
 				const int notePeriod = std::max(1, int(0.1 * sr / frames));
 				auto next = clock_type::now();
 				for (int64_t b = 0; running; ++b) {
@@ -149,8 +175,9 @@ int main(int argc, char **argv) {
 					}
 					clap_process_t proc{b * frames, frames, nullptr, &inBuf, &outBuf, 1, 1, &events.in, &events.out};
 					const auto t0 = clock_type::now();
-					p.plugin->process(p.plugin, &proc);
+					rtProcess(p.plugin, &proc);
 					const double ms = std::chrono::duration<double, std::milli>(clock_type::now() - t0).count();
+					if (b == 0) p.firstMs = ms;
 					if (b > 0 && ms > p.worstMs) p.worstMs = ms; // the first block pays Wasmtime's per-thread setup
 					if (b > 0 && ms > blockMs) ++p.late;
 					++p.blocks;
@@ -192,11 +219,13 @@ int main(int argc, char **argv) {
 			++loads;
 		}
 		running = false;
-		double worst = 0;
+		double worst = 0, first = 0, start = 0;
 		int late = 0, blocks = 0;
 		for (auto &p : plugins) {
 			p.audio.join();
 			worst = std::max(worst, p.worstMs.load());
+			first = std::max(first, p.firstMs.load());
+			start = std::max(start, p.startMs.load());
 			late += p.late;
 			blocks += p.blocks;
 		}
@@ -211,8 +240,8 @@ int main(int argc, char **argv) {
 			failed = true;
 		}
 		std::printf("cycle %d: %d instances, create+activate %.1f ms, destroy %.1f ms | %d state loads (longest %.1f ms) | "
-		            "%d blocks, worst process %.2f ms, %d late | RSS %.1f MB\n",
-		            cycle, instances, createMs, destroyMs, loads, longestLoadMs, blocks, worst, late, rssBytes() / 1048576.0);
+		            "%d blocks, worst process %.2f ms (first block %.2f ms, start_processing %.2f ms), %d late | RSS %.1f MB\n",
+		            cycle, instances, createMs, destroyMs, loads, longestLoadMs, blocks, worst, first, start, late, rssBytes() / 1048576.0);
 	}
 	wclap_close(wclap);
 	std::printf(failed ? "FAIL\n" : "done\n");
