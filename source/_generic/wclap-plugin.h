@@ -91,15 +91,23 @@ struct Plugin {
 	};
 
 	// Host methods
+	// Guards the event lists below. Not used by an attached plugin (thread-attach shim): its event lists are only
+	// touched inside `process` and `params.flush`, which CLAP never runs at once; `eventsInUse` checks that without
+	// ever waiting.
 	std::recursive_mutex hostEventsMutex;
+	std::atomic<bool> eventsInUse{false};
+	std::unique_lock<std::recursive_mutex> eventsLockUnlessAttached() {
+		if (audioAttached) return std::unique_lock<std::recursive_mutex>{hostEventsMutex, std::defer_lock};
+		return std::unique_lock<std::recursive_mutex>{hostEventsMutex};
+	}
 	std::vector<Pointer<const wclap_event_header>> inputEvents;
 	const clap_output_events *hostOutputEvents = nullptr;
 	uint32_t inputEventsSize() {
-		std::unique_lock<std::recursive_mutex> lock{hostEventsMutex};
+		auto lock = eventsLockUnlessAttached();
 		return uint32_t(inputEvents.size());
 	}
 	Pointer<const wclap_event_header> inputEventsGet(uint32_t index) {
-		std::unique_lock<std::recursive_mutex> lock{hostEventsMutex};
+		auto lock = eventsLockUnlessAttached();
 		if (index < inputEvents.size()) return inputEvents[index];
 		return {0};
 	}
@@ -143,7 +151,7 @@ struct Plugin {
 		}
 	}
 	bool outputEventsTryPush(Pointer<const wclap_event_header> event) {
-		std::unique_lock<std::recursive_mutex> lock{hostEventsMutex};
+		auto lock = eventsLockUnlessAttached();
 		if (!hostOutputEvents) return false;
 		auto eventHeader = audioThread->get(event);
 		if (eventHeader.space_id != CLAP_CORE_EVENT_SPACE_ID) return false;
@@ -310,6 +318,7 @@ private:
 		destroyCalled = true;
 		module.pluginList.release(pluginListIndex);
 	}
+	std::atomic<bool> active{false}; // set by activate/deactivate (main thread)
 	bool pluginActivate(double sRate, uint32_t minFrames, uint32_t maxFrames) {
 		activeSampleRate = sRate > 0 ? sRate : 48000;
 		if (!maybeAudioThread) concealer.prepare(kConcealChannels, activeSampleRate); // allocates: main thread
@@ -319,9 +328,12 @@ private:
 			auto scoped = arena->scoped();
 			scoped.reserve(size_t(maxFrames)*sizeof(double)*2*kArenaChannels + 64*1024, 16);
 		}
-		return audioThread->call(ptr[&wclap_plugin::activate], ptr, sRate, minFrames, maxFrames);
+		const bool ok = audioThread->call(ptr[&wclap_plugin::activate], ptr, sRate, minFrames, maxFrames);
+		active.store(ok, std::memory_order_relaxed);
+		return ok;
 	}
 	void pluginDeactivate() {
+		active.store(false, std::memory_order_relaxed);
 		audioThread->call(ptr[&wclap_plugin::deactivate], ptr);
 	}
 	bool pluginStartProcessing() {
@@ -387,6 +399,19 @@ private:
 		// only tried, so the order against the main thread (events, then instance) can't deadlock.
 		std::unique_lock<wclap_bridge::RecursiveSpinMutex> instanceLock;
 		std::unique_lock<std::recursive_mutex> eventsLock{hostEventsMutex, std::defer_lock};
+		if (audioAttached) {
+			// No lock: a params.flush at the same time breaks CLAP's rules. Never wait for it: skip the block.
+			if (eventsInUse.exchange(true, std::memory_order_acquire)) {
+				skipBlock(process);
+				return CLAP_PROCESS_CONTINUE;
+			}
+		}
+		struct EventsRelease {
+			std::atomic<bool> *flag;
+			~EventsRelease() {
+				if (flag) flag->store(false, std::memory_order_release);
+			}
+		} eventsRelease{audioAttached ? &eventsInUse : nullptr};
 		if (!maybeAudioThread) {
 			auto *mutex = module.instanceGroup->singleThreadMutex();
 			const double ratio = std::clamp(double(wclap_bridge::audioWaitRatio.load(std::memory_order_relaxed)), 0.0, 0.9);
@@ -409,7 +434,7 @@ private:
 		module.setPlugin(outEvents, pluginListIndex);
 
 		// Input/output events
-		if (!eventsLock.owns_lock()) eventsLock.lock(); // with shared memory: the host never flushes while processing
+		if (!eventsLock.owns_lock() && !audioAttached) eventsLock.lock(); // with shared memory: the host never flushes while processing
 		inputEvents.resize(0);
 		// events of skipped blocks first (time 0, so the list stays sorted)
 		for (size_t offset = 0; offset < carriedSize;) {
@@ -1111,6 +1136,11 @@ private:
 		return result;
 	}
 	void params_flush(const clap_input_events *eventsIn, const clap_output_events *eventsOut) {
+		if (audioAttached && active.load(std::memory_order_relaxed)) {
+			// Active: CLAP calls this on the audio thread, instead of `process`. Run it on the audio instance, so it
+			// doesn't wait for the main instance either. (Inactive: the main thread, as below; nothing processes.)
+			return paramsFlushAttached(eventsIn, eventsOut);
+		}
 		auto scoped = arena->scoped(); // use the audio-thread arena
 		auto inEvents = scoped.copyAcross(module.inputEventsTemplate);
 		auto outEvents = scoped.copyAcross(module.outputEventsTemplate);
@@ -1129,6 +1159,26 @@ private:
 		mainThread->call(paramsExt[&wclap_plugin_params::flush], ptr, inEvents, outEvents);
 
 		hostOutputEvents = nullptr;
+	}
+	void paramsFlushAttached(const clap_input_events *eventsIn, const clap_output_events *eventsOut) {
+		if (eventsInUse.exchange(true, std::memory_order_acquire)) { // `process` at the same time: CLAP forbids it
+			wclap_bridge::audioSkippedFlushes.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		auto scoped = arena->scoped();
+		auto inEvents = scoped.copyAcross(module.inputEventsTemplate);
+		auto outEvents = scoped.copyAcross(module.outputEventsTemplate);
+		module.setPlugin(inEvents, pluginListIndex);
+		module.setPlugin(outEvents, pluginListIndex);
+		inputEvents.resize(0);
+		uint32_t count = eventsIn->size(eventsIn);
+		for (uint32_t i = 0; i < count; ++i) {
+			tryCopyInputEvent(scoped, eventsIn->get(eventsIn, i));
+		}
+		hostOutputEvents = eventsOut;
+		audioThread->call(paramsExt[&wclap_plugin_params::flush], ptr, inEvents, outEvents);
+		hostOutputEvents = nullptr;
+		eventsInUse.store(false, std::memory_order_release);
 	}
 
 	Pointer<const wclap_plugin_preset_load> presetLoadExt;

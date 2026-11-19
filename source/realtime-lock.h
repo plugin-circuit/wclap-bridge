@@ -74,6 +74,10 @@ inline std::atomic<float> audioWaitRatio{0.2f};
 inline std::atomic<bool> concealDropouts{true};
 // Blocks skipped because the instance stayed busy past the deadline, since start.
 inline std::atomic<std::uint64_t> audioSkippedBlocks{0};
+// Attached audio instances (thread-attach shim): params.flush calls dropped because `process` ran at the same time
+// (a host breaking CLAP's threading rules), and input events dropped because they didn't fit the block's arena.
+inline std::atomic<std::uint64_t> audioSkippedFlushes{0};
+inline std::atomic<std::uint64_t> audioDroppedEvents{0};
 
 // Try `mutex` until `budget` has passed (by reading the clock: the audio thread never sleeps here).
 template <class Mutex>
