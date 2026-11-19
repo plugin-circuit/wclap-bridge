@@ -5,7 +5,7 @@
 #include "wclap/wclap.hpp"
 #include "wclap/instance.hpp"
 #include "wclap/memory-arena.hpp"
-#include "wclap/index-lookup.hpp"
+#include "../plugin-lookup.h"
 
 #include "../instance.h"
 
@@ -91,7 +91,7 @@ struct WclapModuleBase {
 		}
 	}
 
-	wclap::IndexLookup<Plugin> pluginList;
+	wclap_bridge::PluginLookup<Plugin> pluginList; // wait-free get(): host callbacks run on the audio thread
 	
 	// Use the `void *` context pointer of a struct to find the `Plugin`.
 	static Plugin * getPlugin(void *context, Pointer<const wclap_host> host) {
