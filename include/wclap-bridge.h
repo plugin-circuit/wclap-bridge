@@ -26,6 +26,7 @@ void wclap_set_conceal_dropouts(bool conceal);
 uint64_t wclap_audio_skipped_blocks();
 void wclap_global_deinit();
 
+// Paths are UTF-8 on every platform.
 // Opens a WCLAP, returning an opaque identifier (or null if there was an IO failure).  Even if it returns a non-null handle, you should immediately check `wclap_get_error()`
 void * wclap_open(const char *wclapDir);
 

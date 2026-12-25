@@ -10,6 +10,7 @@
 #include "./instance.h"
 #include "./wclap-module.h"
 
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <fstream>
@@ -80,9 +81,10 @@ void * wclap_open_with_dirs(const char *wclapDir, const char *presetDir, const c
 		return nullptr;
 	}
 
-	std::ifstream wasmFile{ensureTrailingSlash(wclapDir) + "module.wasm", std::ios::binary};
+	// UTF-8, as Wasmtime reads its paths: a narrow string would be in the user's code page on Windows
+	std::ifstream wasmFile{std::filesystem::u8path(ensureTrailingSlash(wclapDir) + "module.wasm"), std::ios::binary};
 	if (!wasmFile) {
-		wasmFile = std::ifstream{wclapDir, std::ios::binary};
+		wasmFile = std::ifstream{std::filesystem::u8path(wclapDir), std::ios::binary};
 		if (wasmFile) wclapDir = nullptr; // if it's not a bundle, don't provide /plugin/
 	}
 	if (!wasmFile) {

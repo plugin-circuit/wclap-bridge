@@ -370,23 +370,22 @@ struct InstanceGroup {
 		if (wtModule) wasmtime_module_delete(wtModule);
 	}
 	
-	std::optional<std::string> mapPath(const std::string &virtualPath) {
-		std::filesystem::path path = virtualPath;
-		path = std::filesystem::absolute(path.make_preferred()); // remove all `/../` etc.
-		auto testPrefix = [&](std::optional<std::string> &dir, const char *prefix) -> bool {
+	// The file behind a virtual path, always inside its directory. The virtual path is split off as text first: as a
+	// native path it would get a drive letter on Windows, and `//` would make the rest absolute.
+	std::optional<std::filesystem::path> mapPath(const std::string &virtualPath) {
+		namespace fs = std::filesystem;
+		auto mapped = [&](const std::optional<std::string> &dir, const char *prefix) -> std::optional<fs::path> {
 			auto length = std::strlen(prefix);
-			if (dir && virtualPath.substr(0, length) == prefix) {
-				path = std::filesystem::path(path.string().substr(length));
-				path = std::filesystem::path(*dir) / path;
-				return true;
-			}
-			return false;
+			if (!dir || virtualPath.compare(0, length, prefix) != 0) return {};
+			auto start = virtualPath.find_first_not_of('/', length);
+			auto inside = fs::u8path(start == std::string::npos ? std::string{} : virtualPath.substr(start)).lexically_normal();
+			if (inside.has_root_path() || (!inside.empty() && *inside.begin() == "..")) return {};
+			return fs::u8path(*dir) / inside.make_preferred();
 		};
-		if (testPrefix(wclapDir, "/plugin.wclap/")) return path.string();
-		if (testPrefix(presetDir, "/presets/")) return path.string();
-		if (testPrefix(cacheDir, "/cache/")) return path.string();
-		if (testPrefix(varDir, "/var/")) return path.string();
-		return {};
+		if (auto path = mapped(wclapDir, "/plugin.wclap/")) return path;
+		if (auto path = mapped(presetDir, "/presets/")) return path;
+		if (auto path = mapped(cacheDir, "/cache/")) return path;
+		return mapped(varDir, "/var/");
 	}
 
 	wclap::Instance<InstanceImpl> *singleThread = nullptr;
