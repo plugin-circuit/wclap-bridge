@@ -15,6 +15,8 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <sys/stat.h>
+
 #if !__has_feature(objc_arc)
 #error "needs -fobjc-arc"
 #endif
@@ -178,6 +180,7 @@ private:
 		NSString *body = message.body;
 		if ([body isEqualToString:@"n"]) {
 			answerPoll(nil); // the document before
+			core->arrived();
 			poll = [reply copy];
 			if (core->hasQueue()) flush();
 			return;
@@ -205,19 +208,27 @@ private:
 
 	void openLink(NSURL *url) {
 		const auto text = string(url.absoluteString);
-		if (!PageCore::isExternal(text)) return;
-		if (dialogs.openLink) dialogs.openLink(text);
+		if (!PageCore::isExternal(text) || !requests.allows(Ask::link)) return;
+		if (const auto open = dialogs.openLink) open(text); // a copy: it may close us
 		else [[NSWorkspace sharedWorkspace] openURL:url];
 	}
 
+	// Only the page itself may ask the user, not frames in it, which can come from elsewhere. WebKit says which frame
+	// it is (WKNavigationAction.sourceFrame, WKFrameInfo.mainFrame), but calls a page's own click() a click: whether
+	// the user was there, `requests` knows from the events our view got.
 	WKNavigationActionPolicy decide(WKNavigationAction *action) {
 		if (@available(macOS 11.3, *))
-			if (action.shouldPerformDownload) return download(action.request.URL);
+			if (action.shouldPerformDownload)
+				return action.sourceFrame.mainFrame ? download(action.request.URL) : WKNavigationActionPolicyCancel;
 		if (!action.targetFrame) return WKNavigationActionPolicyAllow; // a new window: see newWindow()
 		if (!action.targetFrame.mainFrame) return WKNavigationActionPolicyAllow;
 		if (core->isOwnPage(string(action.request.URL.absoluteString))) return WKNavigationActionPolicyAllow;
-		if (action.navigationType == WKNavigationTypeLinkActivated) openLink(action.request.URL);
+		if (action.navigationType == WKNavigationTypeLinkActivated && action.sourceFrame.mainFrame)
+			openLink(action.request.URL);
 		return WKNavigationActionPolicyCancel;
+	}
+	void newWindow(WKNavigationAction *action) {
+		if (action.sourceFrame.mainFrame) openLink(action.request.URL);
 	}
 
 	API_AVAILABLE(macos(11.3)) WKNavigationActionPolicy download(NSURL *url) {
@@ -226,23 +237,98 @@ private:
 		if (!core->isServed(text)) return WKNavigationActionPolicyDownload;
 		// WebKit's downloads know nothing of our scheme
 		const auto page = core;
-		saveFile(name, ^(NSURL *file) {
-			if (!file) return;
+		saveFile(name, ^(NSURL *target) {
+			if (!target) return;
 			const auto response = page->respond(text, "");
-			if (response.status != 200) return;
-			[[NSData dataWithBytes:response.body.data() length:response.body.size()] writeToURL:file atomically:NO];
+			if (page->closed) return;
+			if (response.status != 200) return notSaved(target, nil);
+			NSError *error = nil;
+			auto *file = placeFor(target, &error);
+			auto *data = [NSData dataWithBytes:response.body.data() length:response.body.size()];
+			if (!file || ![data writeToURL:file options:0 error:&error] || !putInPlace(file, target, &error))
+				notSaved(target, error);
 		});
 		return WKNavigationActionPolicyCancel;
 	}
 
+	// Files are written apart, and take the place of the old one in one step when they are complete. The system has
+	// folders for that, on the same volume, also for a host in a sandbox, which may write to no other file.
+	static NSURL *placeFor(NSURL *target, NSError **error) {
+		auto *folder = [[NSFileManager defaultManager] URLForDirectory:NSItemReplacementDirectory
+		                                                      inDomain:NSUserDomainMask
+		                                             appropriateForURL:target
+		                                                        create:YES
+		                                                         error:error];
+		return [folder URLByAppendingPathComponent:target.lastPathComponent];
+	}
+	static bool putInPlace(NSURL *file, NSURL *target, NSError **error) {
+		auto *files = [NSFileManager defaultManager];
+		// from a third party's page: the system is to look at it before it runs
+		auto *origin = @{
+			(__bridge NSString *)kLSQuarantineTypeKey : (__bridge NSString *)kLSQuarantineTypeOtherDownload,
+			(__bridge NSString *)kLSQuarantineAgentNameKey : NSProcessInfo.processInfo.processName,
+		};
+		bool done = [file setResourceValue:origin forKey:NSURLQuarantinePropertiesKey error:error];
+		struct stat old;
+		if (done && lstat(target.fileSystemRepresentation, &old) != 0) {
+			done = [files moveItemAtURL:file toURL:target error:error];
+		} else if (done && S_ISDIR(old.st_mode)) {
+			done = false; // what is in there isn't ours to remove
+			*error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError userInfo:nil];
+		} else if (done) {
+			done = [files replaceItemAtURL:target
+			                 withItemAtURL:file
+			                backupItemName:nil
+			                       options:NSFileManagerItemReplacementUsingNewMetadataOnly
+			              resultingItemURL:nil
+			                         error:error];
+		}
+		[files removeItemAtURL:file.URLByDeletingLastPathComponent error:nil];
+		return done;
+	}
+	void notSaved(NSURL *target, NSError *error) {
+		auto *text = [NSString stringWithFormat:@"“%@” couldn’t be saved.", target.lastPathComponent];
+		if (error) text = [text stringByAppendingFormat:@"\n%@", error.localizedDescription];
+		message(PageDialogs::Kind::alert, text, nil, [](Answer) {});
+	}
+
+	// WebKit's own downloads (of blobs, say). They go on if our view is closed: the download keeps its delegate.
+	static constexpr char kDelegate = 0, kTarget = 0, kFile = 0;
+	API_AVAILABLE(macos(11.3)) static void follow(WKDownload *download, id delegate) {
+		objc_setAssociatedObject(download, &kDelegate, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		download.delegate = delegate;
+	}
+	API_AVAILABLE(macos(11.3)) void save(WKDownload *download, NSString *name, void (^handler)(NSURL *)) {
+		const auto page = core;
+		saveFile(name, ^(NSURL *target) {
+			NSError *error = nil;
+			auto *file = target ? placeFor(target, &error) : nil;
+			objc_setAssociatedObject(download, &kTarget, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			objc_setAssociatedObject(download, &kFile, file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			handler(file); // nil: cancelled
+			if (error && !page->closed) notSaved(target, error);
+		});
+	}
+	API_AVAILABLE(macos(11.3)) static void ended(WKDownload *download, MacPageView *owner, NSError *error) {
+		NSURL *target = objc_getAssociatedObject(download, &kTarget),
+		      *file = objc_getAssociatedObject(download, &kFile);
+		if (!file) return; // refused before
+		if (error) [[NSFileManager defaultManager] removeItemAtURL:file.URLByDeletingLastPathComponent error:nil];
+		else if (putInPlace(file, target, &error)) return;
+		if (owner) owner->notSaved(target, error);
+	}
+
 	void crashed() {
 		const auto now = NSProcessInfo.processInfo.systemUptime;
+		answerPoll(nil); // nobody is there: what is sent from now on waits
+		core->resend();
 		if (now - std::exchange(lastCrash, now) > 10) load(); // not again and again
 	}
 
 	// --- requests to the user ---
 
 	PageRequests requests;
+	using Ask = PageRequests::Ask;
 
 	void showPanel(NSSavePanel *panel) {
 		// not a sheet, which hosts' floating windows may not take, but above them
@@ -250,13 +336,14 @@ private:
 	}
 
 	void openFiles(WKOpenPanelParameters *parameters, void (^handler)(NSArray<NSURL *> *)) {
+		if (!requests.allows(Ask::openFiles)) return handler(nil);
 		const auto answer = [handler](PageDialogs::Files files) {
 			auto *urls = [NSMutableArray array];
 			for (const auto &file : files) [urls addObject:[NSURL fileURLWithPath:string(file.native())]];
 			handler(urls.count ? urls : nil);
 		};
-		if (dialogs.openFiles)
-			return dialogs.openFiles(parameters.allowsMultipleSelection, parameters.allowsDirectories,
+		if (const auto open = dialogs.openFiles) // a copy: it may close us
+			return open(parameters.allowsMultipleSelection, parameters.allowsDirectories,
 			    requests.add<PageDialogs::Files>(answer));
 		auto *panel = [NSOpenPanel openPanel];
 		panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
@@ -273,14 +360,11 @@ private:
 	}
 
 	void saveFile(NSString *name, void (^handler)(NSURL *)) {
+		if (!requests.allows(Ask::save)) return handler(nil);
 		const auto answer = [handler](std::filesystem::path file) {
-			if (file.empty()) return handler(nil);
-			auto *url = [NSURL fileURLWithPath:string(file.native())];
-			[[NSFileManager defaultManager] removeItemAtURL:url
-			                                          error:nil]; // the user agreed; WebKit wouldn't write over it
-			handler(url);
+			handler(file.empty() ? nil : [NSURL fileURLWithPath:string(file.native())]);
 		};
-		if (dialogs.saveFile) return dialogs.saveFile(string(name), requests.add<std::filesystem::path>(answer));
+		if (const auto save = dialogs.saveFile) return save(string(name), requests.add<std::filesystem::path>(answer));
 		auto *panel = [NSSavePanel savePanel];
 		panel.nameFieldStringValue = name;
 		panel.canCreateDirectories = YES;
@@ -293,14 +377,20 @@ private:
 	}
 
 	using Answer = std::optional<std::string>;
+	void ask(PageDialogs::Kind kind, NSString *text, NSString *defaultAnswer, WKFrameInfo *frame,
+	    std::function<void(Answer)> answer) {
+		if (!frame.mainFrame || !requests.allows(Ask::message)) return answer({});
+		message(kind, text, defaultAnswer, std::move(answer));
+	}
 	void message(PageDialogs::Kind kind, NSString *text, NSString *defaultAnswer, std::function<void(Answer)> answer) {
-		if (dialogs.message)
-			return dialogs.message(kind, string(text), string(defaultAnswer), requests.add<Answer>(answer));
+		const bool isAlert = kind == PageDialogs::Kind::alert;
+		if (const auto show = dialogs.message)
+			return show(kind, string(text), string(defaultAnswer), requests.add<Answer>(answer, {}, isAlert));
 		if (!view.window) return answer({});
 		auto *alert = [[NSAlert alloc] init];
 		alert.messageText = text;
 		[alert addButtonWithTitle:@"OK"];
-		if (kind != PageDialogs::Kind::alert) [alert addButtonWithTitle:@"Cancel"];
+		if (!isAlert) [alert addButtonWithTitle:@"Cancel"];
 		NSTextField *field = nil;
 		if (kind == PageDialogs::Kind::prompt) {
 			field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
@@ -310,7 +400,7 @@ private:
 		}
 		NSWindow *parent = view.window;
 		auto finish = requests.add<Answer>(
-		    answer, [parent, alert] { [parent endSheet:alert.window returnCode:NSModalResponseCancel]; });
+		    answer, [parent, alert] { [parent endSheet:alert.window returnCode:NSModalResponseCancel]; }, isAlert);
 		[alert beginSheetModalForWindow:parent
 		              completionHandler:^(NSModalResponse response) {
 			              const bool ok = response == NSAlertFirstButtonReturn;
@@ -324,6 +414,7 @@ private:
 	NSMutableSet<NSNumber *> *hostKeys = [NSMutableSet set];
 	void keyDown(NSEvent *event) {
 		if (event == lastPress) [hostKeys addObject:@(event.keyCode)];
+		else if (!event.ARepeat) requests.userInput();
 		lastPress = event;
 	}
 	bool isHostKey(NSEvent *event) {
@@ -365,6 +456,11 @@ private:
 			maker.override(@selector(acceptsFirstMouse:), ^BOOL(id, NSEvent *) { return YES; });
 			maker.override(
 			    @selector(willOpenMenu:withEvent:), ^(id, NSMenu *menu, NSEvent *) { [menu removeAllItems]; });
+			for (const SEL mouse : { @selector(mouseDown:), @selector(mouseUp:) })
+				maker.override(mouse, ^(id self, NSEvent *event) {
+					if (auto *owner = ownerOf(self)) owner->requests.userInput();
+					callSuper<void>(self, mouse, event);
+				});
 			maker.override(@selector(keyDown:), ^(id self, NSEvent *event) {
 				if (auto *owner = ownerOf(self)) owner->keyDown(event);
 				callSuper<void>(self, @selector(keyDown:), event);
@@ -417,19 +513,24 @@ private:
 				maker.method(navigation, @selector(webView:decidePolicyForNavigationResponse:decisionHandler:),
 				    ^(id, WKWebView *, WKNavigationResponse *response, void (^decide)(WKNavigationResponsePolicy)) {
 					    decide(response.canShowMIMEType ? WKNavigationResponsePolicyAllow
-					                                    : WKNavigationResponsePolicyDownload);
+					           : response.forMainFrame  ? WKNavigationResponsePolicyDownload
+					                                    : WKNavigationResponsePolicyCancel);
 				    });
 				maker.method(navigation, @selector(webView:navigationAction:didBecomeDownload:),
-				    ^(id self, WKWebView *, WKNavigationAction *, WKDownload *download) { download.delegate = self; });
+				    ^(id self, WKWebView *, WKNavigationAction *, WKDownload *download) { follow(download, self); });
 				maker.method(navigation, @selector(webView:navigationResponse:didBecomeDownload:),
-				    ^(id self, WKWebView *, WKNavigationResponse *, WKDownload *download) {
-					    download.delegate = self;
-				    });
+				    ^(id self, WKWebView *, WKNavigationResponse *, WKDownload *download) { follow(download, self); });
 				maker.method(@protocol(WKDownloadDelegate),
 				    @selector(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:),
-				    ^(id self, WKDownload *, NSURLResponse *, NSString *name, void (^handler)(NSURL *)) {
-					    if (auto *owner = ownerOf(self)) owner->saveFile(name, handler);
+				    ^(id self, WKDownload *download, NSURLResponse *, NSString *name, void (^handler)(NSURL *)) {
+					    if (auto *owner = ownerOf(self)) owner->save(download, name, handler);
 					    else handler(nil);
+				    });
+				maker.method(@protocol(WKDownloadDelegate), @selector(downloadDidFinish:),
+				    ^(id self, WKDownload *download) { ended(download, ownerOf(self), nil); });
+				maker.method(@protocol(WKDownloadDelegate), @selector(download:didFailWithError:resumeData:),
+				    ^(id self, WKDownload *download, NSError *error, NSData *) {
+					    ended(download, ownerOf(self), error);
 				    });
 			}
 
@@ -437,35 +538,37 @@ private:
 			maker.method(ui, @selector(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
 			    ^WKWebView *(
 			        id self, WKWebView *, WKWebViewConfiguration *, WKNavigationAction *action, WKWindowFeatures *) {
-				    if (auto *owner = ownerOf(self)) owner->openLink(action.request.URL);
+				    if (auto *owner = ownerOf(self)) owner->newWindow(action);
 				    return nil;
 			    });
 			maker.method(ui, @selector(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:),
-			    ^(id self, WKWebView *, WKOpenPanelParameters *parameters, WKFrameInfo *,
+			    ^(id self, WKWebView *, WKOpenPanelParameters *parameters, WKFrameInfo *frame,
 			        void (^handler)(NSArray<NSURL *> *)) {
-				    if (auto *owner = ownerOf(self)) owner->openFiles(parameters, handler);
+				    auto *owner = ownerOf(self);
+				    if (owner && frame.mainFrame) owner->openFiles(parameters, handler);
 				    else handler(nil);
 			    });
 			using Kind = PageDialogs::Kind;
 			maker.method(ui, @selector(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:),
-			    ^(id self, WKWebView *, NSString *text, WKFrameInfo *, void (^handler)(void)) {
-				    if (auto *owner = ownerOf(self)) owner->message(Kind::alert, text, nil, [=](Answer) { handler(); });
+			    ^(id self, WKWebView *, NSString *text, WKFrameInfo *frame, void (^handler)(void)) {
+				    if (auto *owner = ownerOf(self))
+					    owner->ask(Kind::alert, text, nil, frame, [=](Answer) { handler(); });
 				    else handler();
 			    });
 			maker.method(ui,
 			    @selector(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:),
-			    ^(id self, WKWebView *, NSString *text, WKFrameInfo *, void (^handler)(BOOL)) {
+			    ^(id self, WKWebView *, NSString *text, WKFrameInfo *frame, void (^handler)(BOOL)) {
 				    if (auto *owner = ownerOf(self))
-					    owner->message(Kind::confirm, text, nil, [=](Answer given) { handler(given.has_value()); });
+					    owner->ask(Kind::confirm, text, nil, frame, [=](Answer given) { handler(given.has_value()); });
 				    else handler(NO);
 			    });
 			maker.method(ui,
 			    @selector(
 			        webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:),
-			    ^(id self, WKWebView *, NSString *text, NSString *defaultAnswer, WKFrameInfo *,
+			    ^(id self, WKWebView *, NSString *text, NSString *defaultAnswer, WKFrameInfo *frame,
 			        void (^handler)(NSString *)) {
 				    if (auto *owner = ownerOf(self))
-					    owner->message(Kind::prompt, text, defaultAnswer,
+					    owner->ask(Kind::prompt, text, defaultAnswer, frame,
 					        [=](Answer given) { handler(given ? string(*given) : nil); });
 				    else handler(nil);
 			    });

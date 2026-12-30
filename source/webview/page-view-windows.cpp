@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cmath>
 #include <deque>
+#include <set>
 
 extern "C" IMAGE_DOS_HEADER __ImageBase; // this module, a DLL inside the host
 
@@ -22,7 +23,7 @@ namespace wclap_bridge {
 
 namespace {
 
-constexpr UINT kSaveFile = WM_APP + 1;
+constexpr UINT kAskUser = WM_APP + 1;
 
 std::wstring wide(std::string_view text) {
 	std::wstring result(size_t(MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0)), 0);
@@ -111,27 +112,21 @@ public:
 	    // a name under localhost is a secure origin, and never looked up
 	    : core(std::make_shared<PageCore>(std::move(options), "https", ".localhost")), dialogs(core->options.dialogs),
 	      comReady(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
-		static const bool registered = [] {
-			WNDCLASSEXW c{};
-			c.cbSize = sizeof(c);
-			c.lpfnWndProc = procedure;
-			c.hInstance = module();
-			c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-			c.lpszClassName = kClass; // a class belongs to its module: other copies of this code don't meet it
-			return RegisterClassExW(&c) != 0;
-		}();
-		if (registered)
-			window = CreateWindowExW(
-			    0, kClass, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, 400, 300, nullptr, nullptr, module(), nullptr);
+		window = CreateWindowExW(0, windowClass.name(), L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, 400, 300, nullptr,
+		    nullptr, module(), nullptr);
 		if (!window) return;
 		SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-		core->unusedKey = [this](bool down, int key, int modifiers) { toHost(down, key, modifiers); };
+		core->unusedKey = [this](bool down, int key, int modifiers) { unusedKey(down, key, modifiers); };
+		core->userInput = [this] {
+			if (isUserHere()) requests.userInput();
+		};
 		start();
 	}
 
 	~WindowsPageView() override {
 		core->closed = true;
 		requests.cancelAll();
+		questions.clear(); // refused as they go, while there is still COM
 		if (controller) controller->Close();
 		if (window) {
 			SetWindowLongPtrW(window, GWLP_USERDATA, 0);
@@ -178,12 +173,54 @@ public:
 	}
 
 private:
-	static constexpr const wchar_t *kClass = L"WclapPageView";
+	// Our window class, there while there are views: Windows doesn't remove a DLL's classes with it, and the next one
+	// at the same address would get a class whose procedure is gone. Each copy of this code has a name of its own.
+	class WindowClass {
+	public:
+		WindowClass() {
+			if (views()++) return;
+			for (int i = 0; i < 100; ++i) { // more than one only if somebody else took the name
+				swprintf(name(), kLength, L"WclapPageView_%p_%d", static_cast<const void *>(module()), i);
+				WNDCLASSEXW c{};
+				c.cbSize = sizeof(c);
+				if (GetClassInfoExW(module(), name(), &c)) {
+					if (c.lpfnWndProc == procedure) return; // ours, left over
+					continue;
+				}
+				c = {};
+				c.cbSize = sizeof(c);
+				c.lpfnWndProc = procedure;
+				c.hInstance = module();
+				c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+				c.lpszClassName = name();
+				if (RegisterClassExW(&c)) return;
+			}
+		}
+		~WindowClass() {
+			if (!--views()) UnregisterClassW(name(), module());
+		}
+		WindowClass(const WindowClass &) = delete;
+		static wchar_t *name() {
+			static wchar_t text[kLength] = L"";
+			return text;
+		}
+
+	private:
+		static constexpr size_t kLength = 64;
+		static int &views() { // main thread only
+			static int count = 0;
+			return count;
+		}
+	};
+	const WindowClass windowClass; // goes after the window
 
 	const std::shared_ptr<PageCore> core;
 	const PageDialogs &dialogs;
 	const bool comReady;
 	PageRequests requests;
+	using Ask = PageRequests::Ask;
+	std::deque<std::function<void()>> questions; // for the user, each asked from a message of its own
+	std::set<int> hostKeys;                      // pressed ones the host got
 	HWND window = nullptr;
 	int width = 400, height = 300;
 	bool visible = true, listening = false, missing = false;
@@ -192,11 +229,6 @@ private:
 	Com<ICoreWebView2Controller> controller;
 	Com<ICoreWebView2> web;
 	ULONGLONG lastCrash = 0;
-	struct Save {
-		Com<ICoreWebView2DownloadStartingEventArgs> download;
-		Com<ICoreWebView2Deferral> deferral;
-	};
-	std::deque<Save> saves;
 
 	static HINSTANCE module() { return reinterpret_cast<HINSTANCE>(&__ImageBase); }
 
@@ -231,8 +263,12 @@ private:
 			case WM_ERASEBKGND:
 				if (!self->missing) return 1; // the page does it, or nobody: no flash of white
 				break;
-			case kSaveFile:
-				self->askWhereToSave();
+			case kAskUser:
+				if (!self->questions.empty()) {
+					const auto question = std::move(self->questions.front());
+					self->questions.pop_front();
+					question();
+				}
 				return 0;
 			default:
 				break;
@@ -310,26 +346,13 @@ private:
 		settings->put_IsStatusBarEnabled(FALSE);
 		settings->put_IsZoomControlEnabled(FALSE);
 		settings->put_IsBuiltInErrorPageEnabled(FALSE);
-		if (dialogs.message) settings->put_AreDefaultScriptDialogsEnabled(FALSE);
+		settings->put_AreDefaultScriptDialogsEnabled(FALSE); // ours have limits
 		Com<ICoreWebView2Settings3> more;
 		if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings3, reinterpret_cast<void **>(more.out()))))
 			more->put_AreBrowserAcceleratorKeysEnabled(FALSE); // F5, Ctrl+P
 
 		listen();
-		// There are no worlds apart here: our script comes first, keeps the way to us for itself and takes it from the
-		// page
-		const auto script = PageCore::script(R"js((() => {
-		const native = window.chrome.webview, post = native.postMessage.bind(native), on = native.addEventListener.bind(native)
-		if (window.parent === window) delete window.chrome.webview
-		return {
-			post,
-			listen: (receive) => {
-				on('message', (event) => receive([event.data]))
-				post('n')
-			},
-			keys: true,
-		}
-	})())js");
+		const auto script = PageCore::script(PageCore::webView2Transport);
 		const auto page = core;
 		web->AddScriptToExecuteOnDocumentCreated(
 		    wide(script).c_str(), handler<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
@@ -345,6 +368,8 @@ private:
 
 	void load() { web->Navigate(wide(core->startUrl).c_str()); }
 
+	// What is sent while the page's process ends, before ProcessFailed says so, is lost: WebView2 doesn't tell what
+	// arrived
 	void flush() {
 		for (const auto &text : core->takeQueue()) web->PostWebMessageAsString(wide(text).c_str());
 	}
@@ -382,14 +407,19 @@ private:
 			        LPWSTR uri = nullptr;
 			        event->get_Uri(&uri);
 			        const auto url = take(uri);
-			        if (core->isOwnPage(url)) {
-				        listening = false; // until the new document says so
-				        return;
-			        }
+			        if (core->isOwnPage(url)) return;
 			        event->put_Cancel(TRUE);
 			        BOOL clicked = FALSE;
 			        event->get_IsUserInitiated(&clicked);
 			        if (clicked) openLink(url);
+		        })
+		        .get(),
+		    &token);
+		// A new document, before any script in it, and nothing else: not a download, not a jump inside the page
+		web->add_ContentLoading(
+		    handler<ICoreWebView2ContentLoadingEventHandler>(IID_ICoreWebView2ContentLoadingEventHandler,
+		        [this](ICoreWebView2 *, ICoreWebView2ContentLoadingEventArgs *) {
+			        listening = false; // until it says so
 		        })
 		        .get(),
 		    &token);
@@ -402,6 +432,16 @@ private:
 			        event->get_Uri(&uri);
 			        event->get_IsUserInitiated(&clicked);
 			        const auto url = take(uri);
+			        // only for the page itself, where the runtime tells whose window.open it was
+			        Com<ICoreWebView2NewWindowRequestedEventArgs3> more;
+			        Com<ICoreWebView2FrameInfo> frame;
+			        if (SUCCEEDED(event->QueryInterface(
+			                IID_ICoreWebView2NewWindowRequestedEventArgs3, reinterpret_cast<void **>(more.out()))) &&
+			            SUCCEEDED(more->get_OriginalSourceFrameInfo(frame.out())) && frame) {
+				        LPWSTR source = nullptr;
+				        frame->get_Source(&source);
+				        if (!core->isOwnPage(take(source))) return;
+			        }
 			        if (clicked) openLink(url);
 		        })
 		        .get(),
@@ -412,6 +452,7 @@ private:
 			        COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
 			        event->get_ProcessFailedKind(&kind);
 			        if (kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) return;
+			        listening = false;
 			        const auto now = GetTickCount64();
 			        if (!lastCrash || now - lastCrash > 10000) load(); // not again and again
 			        lastCrash = now;
@@ -419,12 +460,11 @@ private:
 		        .get(),
 		    &token);
 
-		if (dialogs.message)
-			web->add_ScriptDialogOpening(
-			    handler<ICoreWebView2ScriptDialogOpeningEventHandler>(IID_ICoreWebView2ScriptDialogOpeningEventHandler,
-			        [this](ICoreWebView2 *, ICoreWebView2ScriptDialogOpeningEventArgs *event) { message(event); })
-			        .get(),
-			    &token);
+		web->add_ScriptDialogOpening(
+		    handler<ICoreWebView2ScriptDialogOpeningEventHandler>(IID_ICoreWebView2ScriptDialogOpeningEventHandler,
+		        [this](ICoreWebView2 *, ICoreWebView2ScriptDialogOpeningEventArgs *event) { askMessage(event); })
+		        .get(),
+		    &token);
 
 		Com<ICoreWebView2_4> downloads;
 		if (SUCCEEDED(web->QueryInterface(IID_ICoreWebView2_4, reinterpret_cast<void **>(downloads.out()))))
@@ -432,10 +472,7 @@ private:
 			    handler<ICoreWebView2DownloadStartingEventHandler>(IID_ICoreWebView2DownloadStartingEventHandler,
 			        [this](ICoreWebView2 *, ICoreWebView2DownloadStartingEventArgs *event) {
 				        event->put_Handled(TRUE); // without the browser's own window for it
-				        Save save{event, {}};
-				        event->GetDeferral(save.deferral.out());
-				        saves.push_back(std::move(save));
-				        PostMessageW(window, kSaveFile, 0, 0); // a dialog mustn't run inside an event of WebView2
+				        askWhereToSave(event);
 			        })
 			        .get(),
 			    &token);
@@ -463,74 +500,180 @@ private:
 		event->put_Response(answer.get());
 	}
 
+	// Whether the user pressed or moved something just now, and in our window: the script in the page says so, but
+	// Windows has to agree
+	bool isUserHere() const {
+		LASTINPUTINFO last{sizeof(last), 0};
+		return GetForegroundWindow() == GetAncestor(window, GA_ROOT) && GetLastInputInfo(&last) &&
+		       GetTickCount() - last.dwTime < 1000;
+	}
+
 	void openLink(const std::string &url) {
-		if (!PageCore::isExternal(url)) return;
-		if (dialogs.openLink) dialogs.openLink(url);
+		if (!PageCore::isExternal(url) || !requests.allows(Ask::link)) return;
+		if (const auto open = dialogs.openLink) open(url); // a copy: it may close us
 		else ShellExecuteW(nullptr, L"open", wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 	}
 
-	// --- requests to the user: the system's dialogs come from WebView2 itself, except for saving ---
+	// --- requests to the user. The dialog for file inputs is WebView2's own and can't be replaced; Chromium has a
+	// limit of its own for it (a user's gesture, one at a time) ---
 
-	void askWhereToSave() {
-		if (saves.empty()) return;
-		const Save save = std::move(saves.front());
-		saves.pop_front();
-		LPWSTR proposed = nullptr;
-		save.download->get_ResultFilePath(&proposed);
-		const auto name = narrow(std::filesystem::path{wide(take(proposed))}.filename().native());
-		const auto finish = requests.add<std::filesystem::path>([save](std::filesystem::path file) {
-			if (file.empty()) save.download->put_Cancel(TRUE);
-			else save.download->put_ResultFilePath(file.c_str());
-			save.deferral->Complete();
-		});
-		if (dialogs.saveFile) return dialogs.saveFile(name, finish);
-		// This runs messages until the user is done, and the host may close us meanwhile: nothing of ours after it
-		std::filesystem::path file;
-		Com<IFileSaveDialog> dialog;
-		if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileSaveDialog,
-		        reinterpret_cast<void **>(dialog.out())))) {
-			dialog->SetFileName(wide(name).c_str());
-			Com<IShellItem> item;
-			LPWSTR path = nullptr;
-			if (SUCCEEDED(dialog->Show(GetAncestor(window, GA_ROOT))) && SUCCEEDED(dialog->GetResult(item.out())) &&
-			    SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)))
-				file = path;
-			CoTaskMemFree(path);
-		}
-		finish(std::move(file));
+	// WebView2's events must return before a dialog can run
+	void later(std::function<void()> question) {
+		questions.push_back(std::move(question));
+		PostMessageW(window, kAskUser, 0, 0);
 	}
 
-	void message(ICoreWebView2ScriptDialogOpeningEventArgs *event) {
+	void askWhereToSave(ICoreWebView2DownloadStartingEventArgs *event) {
+		if (!requests.allows(Ask::save)) {
+			event->put_Cancel(TRUE);
+			return;
+		}
+		const Com<ICoreWebView2DownloadStartingEventArgs> download{event};
+		Com<ICoreWebView2Deferral> deferral;
+		event->GetDeferral(deferral.out());
+		LPWSTR proposed = nullptr;
+		event->get_ResultFilePath(&proposed);
+		const auto name = narrow(std::filesystem::path{wide(take(proposed))}.filename().native());
+		const auto finish = requests.add<std::filesystem::path>([download, deferral](std::filesystem::path file) {
+			if (file.empty()) download->put_Cancel(TRUE);
+			else download->put_ResultFilePath(file.c_str());
+			deferral->Complete();
+		});
+		later([this, name, finish] {
+			if (const auto save = dialogs.saveFile) return save(name, finish); // a copy: it may close us
+			// This runs messages until the user is done, and the host may close us meanwhile: nothing of ours after it
+			std::filesystem::path file;
+			Com<IFileSaveDialog> dialog;
+			if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileSaveDialog,
+			        reinterpret_cast<void **>(dialog.out())))) {
+				dialog->SetFileName(wide(name).c_str());
+				Com<IShellItem> item;
+				LPWSTR path = nullptr;
+				if (SUCCEEDED(dialog->Show(GetAncestor(window, GA_ROOT))) && SUCCEEDED(dialog->GetResult(item.out())) &&
+				    SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)))
+					file = path;
+				CoTaskMemFree(path);
+			}
+			finish(std::move(file));
+		});
+	}
+
+	using Answer = std::optional<std::string>;
+	void askMessage(ICoreWebView2ScriptDialogOpeningEventArgs *event) {
 		COREWEBVIEW2_SCRIPT_DIALOG_KIND type{};
 		event->get_Kind(&type);
-		if (type == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD) {
+		if (type == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD) { // a page can't keep the user
 			event->Accept();
 			return;
 		}
+		LPWSTR source = nullptr, text = nullptr, initial = nullptr;
+		event->get_Uri(&source);
+		if (!core->isOwnPage(take(source)) || !requests.allows(Ask::message)) return; // as if cancelled
 		const auto kind = type == COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT     ? PageDialogs::Kind::alert
 		                  : type == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM ? PageDialogs::Kind::confirm
 		                                                                    : PageDialogs::Kind::prompt;
-		LPWSTR text = nullptr, initial = nullptr;
 		event->get_Message(&text);
 		event->get_DefaultText(&initial);
 		const Com<ICoreWebView2ScriptDialogOpeningEventArgs> dialog{event};
 		Com<ICoreWebView2Deferral> deferral;
 		event->GetDeferral(deferral.out());
-		using Answer = std::optional<std::string>;
 		const auto question = take(text), proposal = take(initial);
-		dialogs.message(kind, question, proposal, requests.add<Answer>([dialog, deferral](Answer answer) {
-			if (answer) {
-				dialog->put_ResultText(wide(*answer).c_str());
-				dialog->Accept();
+		const auto finish = requests.add<Answer>(
+		    [dialog, deferral](Answer answer) {
+			    if (answer) {
+				    dialog->put_ResultText(wide(*answer).c_str());
+				    dialog->Accept();
+			    }
+			    deferral->Complete();
+		    },
+		    {}, kind == PageDialogs::Kind::alert);
+		later([this, kind, question, proposal, finish] {
+			if (const auto show = dialogs.message) return show(kind, question, proposal, finish); // a copy, as above
+			// Runs messages, as above
+			HWND parent = GetAncestor(window, GA_ROOT);
+			if (kind == PageDialogs::Kind::prompt) return finish(prompt(parent, question, proposal));
+			const UINT buttons = kind == PageDialogs::Kind::alert ? MB_OK : MB_OKCANCEL;
+			const bool ok = MessageBoxW(parent, wide(question).c_str(), L"", buttons) == IDOK;
+			finish(ok ? Answer{""} : Answer{});
+		});
+	}
+
+	// Windows has no dialog with a text field: a template for one, in the layout DialogBoxIndirectParam documents
+	static Answer prompt(HWND parent, const std::string &question, const std::string &proposal) {
+		std::vector<WORD> data;
+		const auto text = [&](std::wstring_view t) {
+			data.insert(data.end(), t.begin(), t.end());
+			data.push_back(0);
+		};
+		const auto put = [&](const auto &value) {
+			const auto *words = reinterpret_cast<const WORD *>(&value);
+			data.insert(data.end(), words, words + sizeof(value) / sizeof(WORD));
+		};
+		const auto item = [&](DWORD style, short x, short y, short w, short h, WORD id, WORD type) {
+			if (data.size() % 2) data.push_back(0); // DWORD aligned
+			put(DLGITEMTEMPLATE{style | WS_CHILD | WS_VISIBLE, 0, x, y, w, h, id});
+			data.insert(data.end(), {0xffff, type});
+		};
+		constexpr WORD button = 0x0080, edit = 0x0081, label = 0x0082, field = 100, words = 101;
+		put(DLGTEMPLATE{
+		    DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 4, 0, 0, 220, 82});
+		data.insert(data.end(), {0, 0}); // no menu, the usual class
+		text(L"");
+		data.push_back(9);
+		text(L"Segoe UI");
+		item(SS_LEFT | SS_NOPREFIX, 8, 8, 204, 28, words, label);
+		text(L"");
+		data.push_back(0);
+		item(ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 8, 40, 204, 13, field, edit);
+		text(L"");
+		data.push_back(0);
+		item(BS_DEFPUSHBUTTON | WS_TABSTOP, 106, 61, 50, 14, IDOK, button);
+		text(L"OK");
+		data.push_back(0);
+		item(BS_PUSHBUTTON | WS_TABSTOP, 162, 61, 50, 14, IDCANCEL, button);
+		text(L"Cancel");
+		data.push_back(0);
+
+		struct Texts {
+			std::wstring question, typed;
+		} texts{wide(question), wide(proposal)};
+		const auto run = [](HWND dialog, UINT message, WPARAM w, LPARAM l) -> INT_PTR {
+			if (message == WM_INITDIALOG) {
+				const auto &given = *reinterpret_cast<const Texts *>(l);
+				SetWindowLongPtrW(dialog, DWLP_USER, l);
+				SetDlgItemTextW(dialog, words, given.question.c_str());
+				SetDlgItemTextW(dialog, field, given.typed.c_str());
+				return TRUE;
 			}
-			deferral->Complete();
-		}));
+			if (message != WM_COMMAND || (LOWORD(w) != IDOK && LOWORD(w) != IDCANCEL)) return FALSE;
+			auto &typed = reinterpret_cast<Texts *>(GetWindowLongPtrW(dialog, DWLP_USER))->typed;
+			typed.resize(size_t(GetWindowTextLengthW(GetDlgItem(dialog, field))) + 1);
+			typed.resize(GetDlgItemTextW(dialog, field, typed.data(), int(typed.size())));
+			EndDialog(dialog, LOWORD(w));
+			return TRUE;
+		};
+		const auto result = DialogBoxIndirectParamW(module(), reinterpret_cast<const DLGTEMPLATE *>(data.data()),
+		    parent, run, reinterpret_cast<LPARAM>(&texts));
+		return result == IDOK ? Answer{narrow(texts.typed)} : Answer{};
 	}
 
 	// --- keys ---
 
-	// WebView2 keeps the keys it gets. Those the page doesn't use go to the first window around us that isn't of this
-	// module (a plugin that hosts plugins has windows in between), as if they had been pressed there.
+	// WebView2 keeps the keys it gets, and tells our code only of some. So the script in the page reports those that
+	// aren't used, and Windows has to confirm them: a key counts as pressed if it is down right now, in our window, and
+	// as released if the host got the press and it is up.
+	void unusedKey(bool down, int key, int modifiers) {
+		if (key <= 0 || key > 0xfe) return;
+		const bool isDown = GetAsyncKeyState(key) & 0x8000;
+		if (down) {
+			if (!isDown || GetForegroundWindow() != GetAncestor(window, GA_ROOT)) return;
+			hostKeys.insert(key);
+		} else if (isDown || !hostKeys.erase(key)) return;
+		toHost(down, key, modifiers);
+	}
+
+	// To the first window around us that isn't of this module (a plugin that hosts plugins has windows in between), as
+	// if it had been pressed there
 	void toHost(bool down, int key, int modifiers) {
 		HWND host = window;
 		while (host && reinterpret_cast<HINSTANCE>(GetClassLongPtrW(host, GCLP_HMODULE)) == module())

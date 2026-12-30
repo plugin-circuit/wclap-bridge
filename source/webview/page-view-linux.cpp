@@ -70,7 +70,6 @@ public:
 		    g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context(), "user-content-manager", scripts, nullptr));
 		g_object_ref_sink(view);
 		g_object_set_data(G_OBJECT(view), kOwner, this);
-		webkit_settings_set_javascript_can_access_clipboard(webkit_web_view_get_settings(view), TRUE);
 		const GdkRGBA nothing{0, 0, 0, 0};
 		webkit_web_view_set_background_color(view, &nothing);
 
@@ -103,6 +102,8 @@ public:
 		connect(
 		    view, "web-process-terminated",
 		    +[](WebKitWebView *, WebKitWebProcessTerminationReason, LinuxPageView *self) {
+			    self->answerPoll({}); // nobody is there: what is sent from now on waits
+			    self->core->resend();
 			    const auto now = g_get_monotonic_time();
 			    if (now - std::exchange(self->lastCrash, now) > 10 * G_USEC_PER_SEC)
 				    self->load(); // not again and again
@@ -112,6 +113,14 @@ public:
 			    self->takeKeyboard();
 			    return FALSE;
 		    });
+		// WebKit calls a page's own click() a user gesture, too, if it is asked soon after one. These come from the
+		// system only.
+		for (const auto *input : {"button-press-event", "button-release-event", "touch-event", "key-press-event"})
+			connect(
+			    view, input, +[](GtkWidget *, GdkEvent *, LinuxPageView *self) -> gboolean {
+				    self->requests.userInput();
+				    return FALSE;
+			    });
 		// WebKit holds a key back until the page has seen it, and lets it through if that didn't use it. It doesn't do
 		// so with releases: they go to whoever got the press.
 		g_signal_connect_after(view, "key-press-event",
@@ -126,19 +135,15 @@ public:
 			    if (self->hostKeys.erase(event->hardware_keycode)) self->toHost(event);
 			    return FALSE;
 		    });
-		if (dialogs.openFiles)
-			connect(
-			    view, "run-file-chooser",
-			    +[](WebKitWebView *, WebKitFileChooserRequest *request, LinuxPageView *self) -> gboolean {
-				    self->openFiles(request);
-				    return TRUE;
-			    });
-		if (dialogs.message)
-			connect(
-			    view, "script-dialog",
-			    +[](WebKitWebView *, WebKitScriptDialog *dialog, LinuxPageView *self) -> gboolean {
-				    return self->message(dialog);
-			    });
+		connect(
+		    view, "run-file-chooser",
+		    +[](WebKitWebView *, WebKitFileChooserRequest *request, LinuxPageView *self) -> gboolean {
+			    return self->openFiles(request);
+		    });
+		connect(
+		    view, "script-dialog", +[](WebKitWebView *, WebKitScriptDialog *dialog, LinuxPageView *self) -> gboolean {
+			    return self->ask(dialog);
+		    });
 		gtk_widget_show(GTK_WIDGET(view));
 		load();
 	}
@@ -153,8 +158,13 @@ public:
 		g_signal_handlers_disconnect_by_data(scripts, this);
 		webkit_web_view_stop_loading(view);
 		detach();
-		gtk_widget_destroy(GTK_WIDGET(view));
-		g_object_unref(view);
+		// Closed from inside one of its signals, WebKit still needs the view when that returns. The last reference ends
+		// it; GLib calls its own function then, as this code may be unloaded.
+		if (g_signal_get_invocation_hint(view)) g_idle_add_once(g_object_unref, view);
+		else {
+			gtk_widget_destroy(GTK_WIDGET(view));
+			g_object_unref(view);
+		}
 		g_object_unref(scripts);
 	}
 
@@ -208,6 +218,7 @@ private:
 	const std::shared_ptr<PageCore> core;
 	const PageDialogs &dialogs;
 	PageRequests requests;
+	using Ask = PageRequests::Ask;
 	WebKitUserContentManager *scripts = nullptr;
 	WebKitWebView *view = nullptr;
 	GtkWidget *plug = nullptr; // around the view while there is a parent
@@ -302,6 +313,7 @@ private:
 		const auto text = jsc_value_is_string(message) ? take(jsc_value_to_string(message)) : "";
 		if (text == "n") {
 			answerPoll({}); // the document before
+			core->arrived();
 			poll = webkit_script_message_reply_ref(reply);
 			pollContext = JSC_CONTEXT(g_object_ref(jsc_value_get_context(message)));
 			if (core->hasQueue()) flush();
@@ -317,8 +329,8 @@ private:
 	// --- where the page may go ---
 
 	void openLink(const char *url) {
-		if (!PageCore::isExternal(url)) return;
-		if (dialogs.openLink) dialogs.openLink(url);
+		if (!PageCore::isExternal(url) || !requests.allows(Ask::link)) return;
+		if (const auto open = dialogs.openLink) open(url); // a copy: it may close us
 		else g_app_info_launch_default_for_uri(url, nullptr, nullptr);
 	}
 
@@ -354,6 +366,30 @@ private:
 
 	// --- requests to the user: the system's dialogs come from WebKit itself, except for saving ---
 
+	// Files are written beside the old one and take its place in one step when they are complete.
+	struct Download {
+		std::filesystem::path target, file;
+		std::string error;
+	};
+	static std::filesystem::path besides(const std::filesystem::path &target) {
+		return target.parent_path() /
+		       ("." + target.filename().string() + "." + std::to_string(g_random_int()) + ".part");
+	}
+	static std::string putInPlace(const std::filesystem::path &file, const std::filesystem::path &target) {
+		std::error_code error, ignored;
+		std::filesystem::rename(file, target, error); // refuses a folder
+		if (error) std::filesystem::remove(file, ignored);
+		return error ? error.message() : "";
+	}
+	void notSaved(const std::filesystem::path &target, const std::string &why) {
+		const auto text = "\"" + target.filename().string() + "\" couldn't be saved." + (why.empty() ? "" : "\n" + why);
+		if (const auto show = dialogs.message) return show(PageDialogs::Kind::alert, text, "", [](const auto &) {});
+		auto *dialog = gtk_message_dialog_new(
+		    nullptr, GtkDialogFlags(0), GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", text.c_str());
+		g_signal_connect(dialog, "response", G_CALLBACK(gtk_widget_destroy), nullptr);
+		gtk_widget_show(dialog);
+	}
+
 	static gboolean decideDestination(WebKitDownload *download, char *suggested, gpointer) {
 		auto *owner = ownerOf(webkit_download_get_web_view(download));
 		if (!owner) {
@@ -361,11 +397,24 @@ private:
 			return TRUE;
 		}
 		g_object_ref(download);
-		owner->saveFile(suggested ? suggested : "download", [download](std::filesystem::path file) {
-			if (file.empty()) webkit_download_cancel(download);
+		owner->saveFile(suggested ? suggested : "download", [download](std::filesystem::path target) {
+			if (target.empty()) webkit_download_cancel(download);
 			else {
-				webkit_download_set_allow_overwrite(download, TRUE); // the user agreed
-				webkit_download_set_destination(download, file.c_str());
+				auto *saving = new Download{target, besides(target), ""};
+				g_signal_connect(download, "failed",
+				    G_CALLBACK(+[](WebKitDownload *, GError *error, Download *d) { d->error = error->message; }),
+				    saving);
+				// comes after "failed", too
+				g_signal_connect_data(
+				    download, "finished", G_CALLBACK(+[](WebKitDownload *self, Download *d) {
+					    std::error_code ignored;
+					    if (d->error.empty()) d->error = putInPlace(d->file, d->target);
+					    else std::filesystem::remove(d->file, ignored);
+					    auto *view = ownerOf(webkit_download_get_web_view(self));
+					    if (view && !d->error.empty()) view->notSaved(d->target, d->error);
+				    }),
+				    saving, +[](gpointer d, GClosure *) { delete static_cast<Download *>(d); }, GConnectFlags(0));
+				webkit_download_set_destination(download, saving->file.c_str());
 			}
 			g_object_unref(download);
 		});
@@ -373,17 +422,26 @@ private:
 	}
 
 	void saveServed(const std::string &url) {
-		saveFile(core->takeDownloadName(url), [page = core, url](std::filesystem::path file) {
-			if (file.empty() || page->closed) return;
+		saveFile(core->takeDownloadName(url), [this, page = core, url](std::filesystem::path target) {
+			if (target.empty()) return;
 			const auto response = page->respond(url, "");
-			if (response.status != 200) return;
+			if (page->closed) return;
+			if (response.status != 200) return notSaved(target, "");
+			const auto file = besides(target);
 			std::ofstream stream(file, std::ios::binary);
 			stream.write(reinterpret_cast<const char *>(response.body.data()), std::streamsize(response.body.size()));
+			stream.close();
+			std::error_code ignored;
+			auto error = stream ? putInPlace(file, target) : std::string{g_strerror(errno)};
+			if (!stream) std::filesystem::remove(file, ignored);
+			if (!error.empty()) notSaved(target, error);
 		});
 	}
 
 	void saveFile(const std::string &name, std::function<void(std::filesystem::path)> answer) {
-		if (dialogs.saveFile) return dialogs.saveFile(name, requests.add<std::filesystem::path>(std::move(answer)));
+		if (!requests.allows(Ask::save)) return answer({});
+		if (const auto save = dialogs.saveFile)
+			return save(name, requests.add<std::filesystem::path>(std::move(answer)));
 		auto *dialog = gtk_file_chooser_native_new(nullptr, nullptr, GTK_FILE_CHOOSER_ACTION_SAVE, nullptr, nullptr);
 		gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog), name.c_str());
 		gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
@@ -404,9 +462,15 @@ private:
 		gtk_native_dialog_show(GTK_NATIVE_DIALOG(dialog));
 	}
 
-	void openFiles(WebKitFileChooserRequest *request) {
+	gboolean openFiles(WebKitFileChooserRequest *request) {
+		if (!requests.allows(Ask::openFiles)) {
+			webkit_file_chooser_request_cancel(request);
+			return TRUE;
+		}
+		const auto open = dialogs.openFiles; // a copy: it may close us
+		if (!open) return FALSE;             // WebKit's own
 		g_object_ref(request);
-		dialogs.openFiles(webkit_file_chooser_request_get_select_multiple(request), false,
+		open(webkit_file_chooser_request_get_select_multiple(request), false,
 		    requests.add<PageDialogs::Files>([request](PageDialogs::Files files) {
 			    std::vector<const char *> names;
 			    for (const auto &file : files) names.push_back(file.c_str());
@@ -415,26 +479,35 @@ private:
 			    else webkit_file_chooser_request_select_files(request, names.data());
 			    g_object_unref(request);
 		    }));
+		return TRUE;
 	}
 
-	gboolean message(WebKitScriptDialog *dialog) {
+	gboolean ask(WebKitScriptDialog *dialog) {
 		using Answer = std::optional<std::string>;
 		const auto type = webkit_script_dialog_get_dialog_type(dialog);
-		if (type == WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM) return FALSE;
+		if (type == WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM) { // a page can't keep the user
+			webkit_script_dialog_confirm_set_confirmed(dialog, TRUE);
+			return TRUE;
+		}
+		if (!requests.allows(Ask::message)) return TRUE; // which closes it, as if cancelled
+		const auto show = dialogs.message;               // a copy: it may close us
+		if (!show) return FALSE;                         // WebKit's own
 		const auto kind = type == WEBKIT_SCRIPT_DIALOG_ALERT     ? PageDialogs::Kind::alert
 		                  : type == WEBKIT_SCRIPT_DIALOG_CONFIRM ? PageDialogs::Kind::confirm
 		                                                         : PageDialogs::Kind::prompt;
 		const char *initial =
 		    kind == PageDialogs::Kind::prompt ? webkit_script_dialog_prompt_get_default_text(dialog) : nullptr;
 		webkit_script_dialog_ref(dialog);
-		dialogs.message(kind, webkit_script_dialog_get_message(dialog), initial ? initial : "",
-		    requests.add<Answer>([dialog, kind](Answer answer) {
-			    if (kind == PageDialogs::Kind::confirm)
-				    webkit_script_dialog_confirm_set_confirmed(dialog, answer.has_value());
-			    if (kind == PageDialogs::Kind::prompt && answer)
-				    webkit_script_dialog_prompt_set_text(dialog, answer->c_str());
-			    webkit_script_dialog_unref(dialog); // the last one ends it
-		    }));
+		show(kind, webkit_script_dialog_get_message(dialog), initial ? initial : "",
+		    requests.add<Answer>(
+		        [dialog, kind](Answer answer) {
+			        if (kind == PageDialogs::Kind::confirm)
+				        webkit_script_dialog_confirm_set_confirmed(dialog, answer.has_value());
+			        if (kind == PageDialogs::Kind::prompt && answer)
+				        webkit_script_dialog_prompt_set_text(dialog, answer->c_str());
+			        webkit_script_dialog_unref(dialog); // the last one ends it
+		        },
+		        {}, kind == PageDialogs::Kind::alert));
 		return TRUE;
 	}
 
@@ -442,10 +515,11 @@ private:
 
 	::Window window() const { return GDK_WINDOW_XID(gtk_widget_get_window(plug)); }
 
+	// As a window manager would: GTK lays its content out when X11 reports the new size
 	void resize() {
 		const IgnoreErrors ignore;
-		gtk_window_resize(GTK_WINDOW(plug), width, height);
-		gdk_window_resize(gtk_widget_get_window(plug), width, height);
+		gtk_window_set_default_size(GTK_WINDOW(plug), width, height);
+		XResizeWindow(display(), window(), unsigned(width), unsigned(height));
 	}
 	void show() {
 		const IgnoreErrors ignore;
@@ -453,22 +527,29 @@ private:
 		XMapWindow(display(), window());
 	}
 
+	// The XEmbed protocol (freedesktop.org, "Messages sent from the embedder to the client"): the window around a
+	// GtkPlug tells it that it is active and has the focus, or it draws no caret and gives its content no keys. A
+	// host's window doesn't, so we do.
+	void tellPlug(long message, long detail, Time when) {
+		XEvent event{};
+		auto &xembed = event.xclient;
+		xembed.type = ClientMessage;
+		xembed.window = window();
+		xembed.message_type = gdk_x11_get_xatom_by_name("_XEMBED");
+		xembed.format = 32;
+		const long content[] = {long(when), message, detail, 0, 0};
+		std::copy(std::begin(content), std::end(content), xembed.data.l);
+		XSendEvent(display(), xembed.window, False, NoEventMask, &event);
+	}
 	void takeKeyboard() {
 		if (!plug) return;
+		enum { XEMBED_WINDOW_ACTIVATE = 1, XEMBED_FOCUS_IN = 4, XEMBED_FOCUS_CURRENT = 0 };
 		const IgnoreErrors ignore;
-		XSetInputFocus(display(), window(), RevertToParent, CurrentTime);
-		constexpr long windowActivate = 1, focusIn = 4; // XEmbed's; GtkPlug waits for them
-		for (const long what : {windowActivate, focusIn}) {
-			XEvent event{};
-			event.xclient.type = ClientMessage;
-			event.xclient.window = window();
-			event.xclient.message_type = XInternAtom(display(), "_XEMBED", False);
-			event.xclient.format = 32;
-			event.xclient.data.l[0] = CurrentTime;
-			event.xclient.data.l[1] = what;
-			XSendEvent(display(), window(), False, NoEventMask, &event);
-		}
+		const Time when = gtk_get_current_event_time(); // of the click: a later change of focus wins
 		gtk_widget_grab_focus(GTK_WIDGET(view));
+		XSetInputFocus(display(), window(), RevertToParent, when);
+		tellPlug(XEMBED_WINDOW_ACTIVATE, 0, when);
+		tellPlug(XEMBED_FOCUS_IN, XEMBED_FOCUS_CURRENT, when);
 	}
 
 	void toHost(const GdkEventKey *key) {

@@ -62,7 +62,8 @@ std::string encodeUrl(std::string_view url) {
 	return encoded;
 }
 
-constexpr size_t kMaxWaiting = 64 * 1024 * 1024; // a page that doesn't listen (or hangs) mustn't fill the memory
+// Base64. A page that doesn't listen (or hangs) mustn't fill the memory, nor one that talks too much.
+constexpr size_t kMaxWaiting = 64 * 1024 * 1024, kMaxFromPage = 64 * 1024 * 1024;
 
 } // namespace
 
@@ -285,11 +286,14 @@ void PageCore::receiveFromScript(std::string_view text) {
 	text.remove_prefix(1);
 	if (kind == 'm') {
 		std::vector<unsigned char> data;
-		if (options.receive && decodeBase64(text, data)) options.receive(data.data(), data.size());
+		if (options.receive && text.size() <= kMaxFromPage && decodeBase64(text, data))
+			options.receive(data.data(), data.size());
 	} else if (kind == 'd') {
 		const auto line = text.find('\n');
 		downloadUrl = text.substr(0, line);
 		downloadName = line == std::string_view::npos ? "" : text.substr(line + 1);
+	} else if (kind == 'u' && userInput) {
+		userInput();
 	} else if (kind == 'e') {
 		editing = text == "1";
 	} else if (kind == 'k' && unusedKey) { // "<d or u>,<key code>,<modifiers>"
@@ -321,20 +325,53 @@ bool PageCore::queue(const void *data, size_t size) {
 
 std::vector<std::string> PageCore::takeQueue() {
 	waitingSize = 0;
-	return std::exchange(waiting, {});
+	underway = std::exchange(waiting, {});
+	return underway;
 }
+
+void PageCore::resend() {
+	for (const auto &text : underway) waitingSize += text.size();
+	underway.insert(underway.end(), std::make_move_iterator(waiting.begin()), std::make_move_iterator(waiting.end()));
+	waiting = std::exchange(underway, {});
+}
+
+// WebView2 has no worlds apart: our script comes first, keeps the way to us for itself and takes it from the page. If
+// that is refused, the page can talk to us as well: nothing it can say there gives it more than its messages do, since
+// Windows is asked about keys and clicks.
+const char *const PageCore::webView2Transport = R"js((() => {
+		const chrome = window.chrome, native = chrome.webview
+		const post = native.postMessage.bind(native), on = native.addEventListener.bind(native)
+		if (window.parent === window) Reflect.deleteProperty(chrome, 'webview')
+		return {
+			post,
+			listen: (receive) => {
+				on('message', (event) => receive([event.data]))
+				post('n')
+			},
+			events: true,
+		}
+	})())js";
 
 std::string PageCore::script(const std::string &transport) {
 	static constexpr std::string_view body = R"js(
 	if (window.parent !== window) return
-	const {post, listen, keys} = transport
+	const {post, listen, events} = transport
+	// In WebView2 the page shares this script's world and can replace every function in it. So what is used after the
+	// start is taken now. `method` makes f(object, ...arguments) of object.f(...arguments).
+	const {atob, btoa, setTimeout, console, Uint8Array, ArrayBuffer, MessageEvent, document} = window
+	const {isView} = ArrayBuffer, {fromCharCode} = String, {apply} = Reflect
+	const method = Function.prototype.bind.bind(Function.prototype.call)
+	const getter = (type, name) => method(Object.getOwnPropertyDescriptor(type.prototype, name).get)
+	const charCodeAt = method(String.prototype.charCodeAt), subarray = method(Uint8Array.prototype.subarray)
+	const dispatch = method(EventTarget.prototype.dispatchEvent), stop = method(Event.prototype.stopImmediatePropagation)
+	const dataOf = getter(MessageEvent, 'data'), sourceOf = getter(MessageEvent, 'source')
 
 	// The plugin -> the page: a message event as if from window.parent, which is this window here
 	const receive = (messages) => {
-		for (const text of messages) {
-			const chars = atob(text), bytes = new Uint8Array(chars.length)
-			for (let i = 0; i < chars.length; ++i) bytes[i] = chars.charCodeAt(i)
-			window.dispatchEvent(new MessageEvent('message', {data: bytes.buffer, origin: window.origin, source: window}))
+		for (let m = 0; m < messages.length; ++m) {
+			const chars = atob(messages[m]), bytes = new Uint8Array(chars.length)
+			for (let i = 0; i < chars.length; ++i) bytes[i] = charCodeAt(chars, i)
+			dispatch(window, new MessageEvent('message', {data: bytes.buffer, origin: window.origin, source: window}))
 		}
 	}
 	// Not before the page can listen: when its scripts have run, or it says something itself
@@ -348,13 +385,14 @@ std::string PageCore::script(const std::string &transport) {
 	// The page -> the plugin: window.parent.postMessage(ArrayBuffer or a view of one). Only the page's own, real messages;
 	// they end here, as they would if the parent were another window. Everything else is left to the page.
 	window.addEventListener('message', (event) => {
-		const data = event.data, view = ArrayBuffer.isView(data)
-		if (!event.isTrusted || event.source !== window || !(view || data instanceof ArrayBuffer)) return
-		event.stopImmediatePropagation()
+		const data = dataOf(event), view = isView(data)
+		if (!event.isTrusted || sourceOf(event) !== window || !(view || data instanceof ArrayBuffer)) return
+		stop(event)
 		start()
 		const bytes = view ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data)
+		if (bytes.length > 48 * 1024 * 1024) return console.error('The message is too long for the plugin')
 		let chars = ''
-		for (let i = 0; i < bytes.length; i += 0x2000) chars += String.fromCharCode(...bytes.subarray(i, i + 0x2000))
+		for (let i = 0; i < bytes.length; i += 0x2000) chars += apply(fromCharCode, null, subarray(bytes, i, i + 0x2000))
 		post('m' + btoa(chars))
 	}, true)
 
@@ -382,8 +420,16 @@ std::string PageCore::script(const std::string &transport) {
 	window.addEventListener('focusin', focused, true)
 	window.addEventListener('focusout', () => post('e0'), true)
 
-	if (keys) {
-		const uses = (e, key) => {
+	if (events) {
+		const typeOf = getter(Event, 'type'), prevented = getter(Event, 'defaultPrevented')
+		const code = getter(KeyboardEvent, 'keyCode'), composing = getter(KeyboardEvent, 'isComposing')
+		const shift = getter(KeyboardEvent, 'shiftKey'), ctrl = getter(KeyboardEvent, 'ctrlKey')
+		const alt = getter(KeyboardEvent, 'altKey'), repeat = getter(KeyboardEvent, 'repeat')
+
+		const input = (event) => { if (event.isTrusted) post('u') }
+		for (const type of ['pointerdown', 'pointerup', 'keydown']) window.addEventListener(type, input, true)
+
+		const uses = (e, key) => { // may ask the page's own functions: it could use the key anyway
 			if (!e || !e.closest) return false
 			if (isText(e) || e.localName === 'select') return true
 			if (e.localName === 'input' && /^(radio|range)$/.test(e.type) && /^(Arrow|Page|Home|End)/.test(key)) return true
@@ -391,10 +437,12 @@ std::string PageCore::script(const std::string &transport) {
 		}
 		const unused = (event) => {
 			if (!event.isTrusted) return
-			const target = event.composedPath()[0], {type, key, keyCode, shiftKey, ctrlKey, altKey, repeat} = event
+			const target = event.composedPath()[0], key = event.key
+			const what = (typeOf(event) === 'keydown' ? 'kd,' : 'ku,') + code(event) + ',' +
+				(shift(event) | ctrl(event) << 1 | alt(event) << 2 | repeat(event) << 3)
 			setTimeout(() => { // after the page's own listeners
-				if (event.defaultPrevented || event.isComposing || uses(target, key)) return
-				post('k' + [type === 'keydown' ? 'd' : 'u', keyCode, shiftKey | ctrlKey << 1 | altKey << 2 | repeat << 3])
+				// releases always: they go to whoever got the press
+				if (typeOf(event) === 'keyup' || !(prevented(event) || composing(event) || uses(target, key))) post(what)
 			})
 		}
 		window.addEventListener('keydown', unused, true)

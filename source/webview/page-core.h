@@ -3,6 +3,7 @@
 
 #include "page-view.h"
 
+#include <chrono>
 #include <map>
 #include <string_view>
 #include <thread>
@@ -45,37 +46,77 @@ public:
 	// The script for the start of every document. `transport` is a JS expression, an object with
 	//   post(text)   to receiveFromScript()
 	//   listen(fn)   calls fn(array of base64 messages) from now on
-	//   keys         true to hand unused keys over (for web views that keep them)
+	//   events       true to report clicks and unused keys, for web views where our own code doesn't get these
 	static std::string script(const std::string &transport);
+	static const char *const webView2Transport;
 	// Text from the script; other frames' has to be refused before
 	void receiveFromScript(std::string_view text);
 
 	std::function<void(bool down, int keyCode, int modifiers)> unusedKey; // modifiers: 1 shift, 2 ctrl, 4 alt, 8 repeat
-	bool editing = false;                                                 // a text field has the focus
+	std::function<void()> userInput; // a click or key in the page, as the script says
+	bool editing = false;            // a text field has the focus
 
 	// For web views that don't download our own files: the name the page gave the link just clicked, or the file's
 	bool isDownload(std::string_view url) const; // the link just clicked is one, to this address
 	std::string takeDownloadName(std::string_view url);
 
 	bool queue(const void *data, size_t size);
-	std::vector<std::string> takeQueue(); // base64
+	// base64. Kept until arrived() says that the page has them: resend() puts them back if its process is gone.
+	std::vector<std::string> takeQueue();
 	bool hasQueue() const { return !waiting.empty(); }
+	void arrived() { underway.clear(); }
+	void resend();
 
 	bool closed = false; // set by the view when it goes
 
 private:
 	std::string startOrigin, downloadUrl, downloadName;
-	std::vector<std::string> waiting;
+	std::vector<std::string> waiting, underway;
 	size_t waitingSize = 0;
 	const std::thread::id thread = std::this_thread::get_id();
 };
 
-// Questions to the user that are still open. A web view wants each answered once, also when the page goes.
+// What a page asks of the user: when it may, and which questions are still open.
+//
+// A page can make its own clicks, and web views count some of them as the user's. So the views report real input
+// (userInput), which a page can't make, and each lets the page ask for one thing: open a link or a file soon after, or
+// save something it may have to make first. While a dialog is open there is no other, and after the user has refused
+// one it takes new input and a moment. Messages (alert, confirm, prompt) also come without input, but only a few.
 class PageRequests {
 public:
-	// For the dialog: takes the answer, the first time only. `close` takes the dialog away if the page goes first.
+	using Clock = std::chrono::steady_clock;
+	enum class Ask { link, openFiles, save, message };
+
+	static constexpr std::chrono::seconds inputCounts{5}, inputCountsForSaving{60}, pauseAfterRefusal{1};
+	static constexpr int messagesPerInput = 3;
+
+	void userInput(Clock::time_point now = Clock::now()) {
+		input = now;
+		messages = messagesPerInput;
+	}
+	// Whether the page may ask this now. It counts as asked then.
+	bool allows(Ask ask, Clock::time_point now = Clock::now()) {
+		if (!open.empty()) return false;
+		if (ask == Ask::message) return messages > 0 && messages--;
+		const auto counts = ask == Ask::save ? inputCountsForSaving : inputCounts;
+		if (!input || now - *input > counts || (refused && now - *refused < pauseAfterRefusal)) return false;
+		input.reset();
+		return true;
+	}
+	// The user's answer. Agreeing is input, too: a page may ask "Really?" before it saves.
+	void answered(bool agreed, Clock::time_point now = Clock::now()) {
+		if (agreed) input = now;
+		else {
+			input.reset();
+			refused = now;
+		}
+	}
+
+	// A web view wants each question answered once, also when the page goes. Returned for the dialog: takes the answer,
+	// the first time only. `close` takes the dialog away if the page goes first. An alert's answer says nothing.
 	template <class Answer>
-	std::function<void(Answer)> add(std::function<void(Answer)> answer, std::function<void()> close = {}) {
+	std::function<void(Answer)> add(
+	    std::function<void(Answer)> answer, std::function<void()> close = {}, bool isAlert = false) {
 		const int number = ++last;
 		auto done = std::make_shared<bool>(false);
 		open[number] = [done, answer, close] {
@@ -83,10 +124,11 @@ public:
 			answer(Answer{});
 			if (close) close();
 		};
-		return [this, number, done, answer](Answer given) {
+		return [this, number, done, answer, isAlert](Answer given) {
 			if (std::exchange(*done, true)) return; // or we are gone
 			const auto reply = answer;
 			open.erase(number);
+			if (!isAlert) answered(says(given));
 			reply(std::move(given));
 		};
 	}
@@ -96,7 +138,12 @@ public:
 
 private:
 	std::map<int, std::function<void()>> open;
-	int last = 0;
+	int last = 0, messages = messagesPerInput;
+	std::optional<Clock::time_point> input, refused; // input: not used yet
+
+	static bool says(const std::filesystem::path &file) { return !file.empty(); }
+	static bool says(const PageDialogs::Files &files) { return !files.empty(); }
+	static bool says(const std::optional<std::string> &text) { return text.has_value(); }
 };
 
 } // namespace wclap_bridge
