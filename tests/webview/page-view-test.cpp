@@ -104,8 +104,12 @@ struct Page {
 		send("run:" + js);
 		return answer();
 	}
+	void clickOnly(const std::string &js) {
+		harness::input(*view);
+		harness::run(*view, js);
+	}
 	std::string click(const std::string &js) { // js says its result
-		harness::click(*view, js);
+		clickOnly(js);
 		return answer();
 	}
 };
@@ -185,6 +189,79 @@ void testCore() {
 	          !PageCore::isExternal("file:///etc/passwd") && !PageCore::isExternal("javascript:1") &&
 	          !PageCore::isExternal("custom://x"),
 	    "links for the browser");
+}
+
+void testLimits() {
+	using Ask = PageRequests::Ask;
+	using Path = std::function<void(fs::path)>;
+	const auto start = PageRequests::Clock::now();
+	const auto at = [&](double seconds) { return start + std::chrono::milliseconds(int(seconds * 1000)); };
+	const Path nothing = [](const fs::path &) {};
+	{
+		PageRequests r;
+		check(!r.allows(Ask::link, at(0)) && !r.allows(Ask::save, at(0)) && !r.allows(Ask::openFiles, at(0)),
+		    "without the user's input no link, no file dialog");
+		r.userInput(at(1));
+		check(r.allows(Ask::link, at(2)) && !r.allows(Ask::link, at(2)), "one for each input");
+		r.userInput(at(3));
+		check(!r.allows(Ask::link, at(9)), "not long after it");
+		check(r.allows(Ask::save, at(30)), "but a file may take a while to make");
+		r.userInput(at(40));
+		check(!r.allows(Ask::save, at(101)), "though not for ever");
+	}
+	{
+		PageRequests r;
+		r.userInput(at(0));
+		check(r.allows(Ask::save, at(0)), "a dialog");
+		const auto first = r.add(nothing);
+		r.userInput(at(1));
+		check(!r.allows(Ask::save, at(1)) && !r.allows(Ask::message, at(1)), "only one at a time");
+		first("");
+		const auto now = PageRequests::Clock::now();
+		r.userInput(now);
+		check(!r.allows(Ask::save, now) && !r.allows(Ask::link, now), "a pause after a refusal");
+		check(r.allows(Ask::save, now + std::chrono::milliseconds(1500)), "then again");
+		r.add(nothing)("file");
+		check(r.allows(Ask::save, PageRequests::Clock::now() + std::chrono::seconds(1)),
+		    "agreeing to one allows another");
+	}
+	PageRequests r;
+	int shown = 0;
+	for (int i = 0; i < 100; ++i) shown += r.allows(Ask::message, at(i));
+	check(shown == 3, "a few messages without input, not a hundred", std::to_string(shown));
+	r.add(std::function<void(std::optional<std::string>)>([](const auto &) {}), {}, true)("");
+	check(!r.allows(Ask::link), "closing an alert is no yes to anything");
+	r.userInput();
+	check(r.allows(Ask::message), "more after the next input");
+
+	PageOptions options;
+	size_t got = 0;
+	options.receive = [&](const unsigned char *, size_t size) { got = size; };
+	const auto core = std::make_shared<PageCore>(options, "wclap", "");
+	std::string big(1 + 40 * 1024 * 1024 / 3 * 4, 'A');
+	big[0] = 'm';
+	core->receiveFromScript(big);
+	check(got > 39 * 1024 * 1024, "40 MB from the page", std::to_string(got));
+	got = 0;
+	big.resize(1 + 68 * 1024 * 1024, 'A');
+	core->receiveFromScript(big);
+	check(got == 0, "but not more than 64 MB of text", std::to_string(got));
+
+	const auto queued = [&](const char *text) { core->queue(text, 1); };
+	queued("1"), queued("2");
+	core->takeQueue();
+	queued("3");
+	core->resend();
+	std::string order;
+	for (const auto &text : core->takeQueue()) {
+		std::vector<unsigned char> data;
+		decodeBase64(text, data);
+		order.append(data.begin(), data.end());
+	}
+	same(order, "123", "messages on their way to a page that ended come again, in order");
+	core->arrived();
+	core->resend();
+	check(!core->hasQueue(), "those that arrived don't");
 }
 
 void testFiles() {
@@ -316,6 +393,12 @@ void testMessages() {
 	check(early.send("early") && waitFor([&] { return early.has("early"); }), "a message sent before the page listens");
 
 	page.messages.clear();
+	if (harness::kill(*page.view)) {
+		page.send("run:'back'");
+		same(page.answer(), "back", "a message sent as the page's process ends reaches the page that follows");
+	} else skip("the page's process can't be ended here");
+
+	page.messages.clear();
 	page.run("(setTimeout(() => location.reload()), 0)");
 	check(waitFor([&] { return page.has("hello"); }), "the page can reload");
 	same(page.run("1 + 1"), "2", "messages work after that");
@@ -331,6 +414,41 @@ void testPrivileges() {
 	              " return Object.getOwnPropertyNames(window).filter((n) =>"
 	              " !fresh.has(n) && !/^(0|say|received|event|webkit|chrome)$/.test(n)).join() })()"),
 	    "", "no names of ours in the page");
+}
+
+// The script as in WebView2, where it shares the page's world, with a page that replaces what it can
+void testSharedWorld() {
+	void *parent = harness::openParent(300, 200);
+	Page page;
+	const std::string transport = "{post: (text) => { log[log.length] = text }, listen: () => {}, events: true}";
+	page.files["/index.html"] = "<!doctype html><script>window.log = []</script><script>" +
+	                            PageCore::script(transport) +
+	                            "</script><script>"
+	                            "Object.defineProperty(KeyboardEvent.prototype, 'keyCode', {get: () => 13});"
+	                            "Array.prototype.toString = () => 'd,13,0';"
+	                            "window.setTimeout = (f) => { f(); f(); f() }</script>" +
+	                            kPage;
+	page.open();
+	page.view->attach(parent);
+	page.view->setVisible(true);
+	const std::string keys =
+	    "(() => { let all = ''; for (const t of log) if (t[0] === 'k') all += t + ' '; return all })()";
+	page.run("(document.dispatchEvent(new KeyboardEvent('keydown', {key: 'x', keyCode: 88})), 0)");
+	same(page.run(keys), "", "made-up keys aren't reported");
+	if (harness::unusedKeys(*page.view, parent, ' ') < 0) skip("keys");
+	else
+		same(page.run(keys), "kd,32,0 ku,32,0 ",
+		    "the key that was pressed is reported, once, whatever the page replaced");
+
+	// a browser that doesn't let go of its object
+	const std::string refusing =
+	    "(() => { 'use strict'; const sent = []; const window = {chrome: Object.freeze({webview: {postMessage: (t) =>"
+	    " sent.push(t), addEventListener: () => {}}})}; window.parent = window;"
+	    " const {post, listen} = " +
+	    std::string(PageCore::webView2Transport) + "; listen(() => {}); post('m'); return sent.join() })()";
+	same(page.run(refusing), "n,m", "messages work if WebView2 keeps its object in the page");
+	page.view.reset();
+	harness::closeParent(parent);
 }
 
 void testOrigins() {
@@ -475,7 +593,9 @@ void testDialogs(bool canReplaceFileDialog) {
 	    "alert, confirm, prompt answered");
 	check(asked == std::vector<std::string>{"0one|", "1two|", "2three|first"}, "with their texts");
 	reply = {};
+	harness::input(*page.view);
 	same(page.run("confirm('') + '/' + prompt('')"), "false/null", "cancelled");
+	harness::pump(1100); // no other dialog right after a refusal
 
 	const std::string pick = "(() => { const i = document.createElement('input'); i.type = 'file'; i.multiple = MANY;"
 	                         " i.onchange = async () => say('=' + (await Promise.all([...i.files].map(async (f) =>"
@@ -492,6 +612,7 @@ void testDialogs(bool canReplaceFileDialog) {
 		check(!multiple, "asked for one");
 		chosen.clear();
 		same(page.click(replaced(pick, "MANY", "false")), "cancelled", "file input cancelled");
+		harness::pump(1100);
 	} else skip("file input: the system's dialog can't be replaced here");
 
 	auto content = [](const fs::path &file) {
@@ -504,24 +625,50 @@ void testDialogs(bool canReplaceFileDialog) {
 	                         " a.href = URL.createObjectURL(new Blob([new Uint8Array([0, 1, 255, 10, 13])]));"
 	                         " a.download = 'my file.bin'; document.body.append(a); a.click() })()";
 	asked.clear();
-	harness::click(*page.view, save);
+	page.clickOnly(save);
 	check(waitFor([&] { return content(target) == std::string("\0\1\xff\n\r", 5); }),
 	    "a blob is saved where the user says, over an old file");
 	check(asked == std::vector<std::string>{"save my file.bin"}, "with the page's file name",
 	    asked.empty() ? "" : asked[0]);
 	target = temporary / "served.txt";
-	harness::click(*page.view, "(() => { const a = document.createElement('a'); a.href = '/files.html';"
-	                           " a.download = 'x.html'; document.body.append(a); a.click() })()");
+	page.clickOnly("(() => { const a = document.createElement('a'); a.href = '/files.html';"
+	               " a.download = 'x.html'; document.body.append(a); a.click() })()");
 	check(waitFor([&] { return content(target) == "x"; }), "a served file is saved");
 	target.clear();
 	asked.clear();
-	harness::click(*page.view, save);
+	page.clickOnly(save);
 	waitFor([&] { return !asked.empty(); });
 	same(page.run("'alive'"), "alive", "saving cancelled");
+	harness::pump(1100);
+
+	// what can't be saved leaves what is there as it was
+	target = temporary / "folder";
+	fs::create_directories(target);
+	std::ofstream(target / "inside.txt") << "kept";
+	asked.clear();
+	page.clickOnly(save);
+	check(waitFor([&] { return asked.size() > 1; }), "a file that can't be saved is reported");
+	check(asked.size() > 1 && asked[1][0] == '0' && asked[1].find("folder") != std::string::npos, "with its name",
+	    asked.empty() ? "" : asked.back());
+	same(content(target / "inside.txt"), "kept", "a folder in its place stays");
+	target = temporary / "old.txt";
+	std::ofstream(target) << "old";
+	asked.clear();
+	page.clickOnly("(() => { const a = document.createElement('a'); a.href = '/missing.txt';"
+	               " a.download = ''; document.body.append(a); a.click() })()");
+	check(waitFor([&] { return asked.size() > 1; }), "nor one that isn't there");
+	same(content(target), "old", "the old file stays");
+	size_t files = 0;
+	for ([[maybe_unused]] const auto &file : fs::directory_iterator(temporary)) ++files;
+	check(files == 6, "nothing else is left over", std::to_string(files));
+	for (const auto *name : {"saved here.bin", "served.txt"}) {
+		if (const int mark = harness::quarantined((temporary / name).string()); mark < 0) skip("quarantine");
+		else check(mark == 1, std::string("marked as from a page: ") + name);
+	}
 
 	auto link = [&](const std::string &js) {
 		links.clear();
-		harness::click(*page.view, js);
+		page.clickOnly(js);
 		waitFor([&] { return !links.empty(); }, 1500);
 		harness::pump(50);
 		const std::string got = links.empty() ? "" : links[0];
@@ -538,6 +685,44 @@ void testDialogs(bool canReplaceFileDialog) {
 	same(link(anchor("mailto:a@example.com", "")), "mailto:a@example.com", "mailto");
 	same(link(anchor("file:///etc/passwd", "")), "", "no file: links");
 	links.clear();
+	page.clickOnly("(() => { for (let i = 0; i < 5; ++i) { const a = document.createElement('a');"
+	               " a.href = 'https://example.com/' + i; document.body.append(a); a.click();"
+	               " window.open('https://example.com/w' + i) } })()");
+	harness::pump(1000);
+	check(links.size() == 1, "one link for a click, not ten", std::to_string(links.size()));
+	links.clear();
+	asked.clear();
+	harness::run(*page.view, anchor("https://example.com/made-up", ""));
+	harness::run(*page.view, save);
+	if (canReplaceFileDialog) harness::run(*page.view, replaced(pick, "MANY", "false"));
+	harness::pump(1000);
+	check(links.empty() && asked.empty(), "a click the page makes itself opens nothing", links.empty() ? "" : links[0]);
+	page.messages.clear();
+	harness::input(*page.view);
+	page.run("(() => { for (let i = 0; i < 20; ++i) alert(i) })()");
+	check(asked.size() == 3, "20 messages in a row: three are shown", std::to_string(asked.size()));
+	if (harness::tellsFrames()) {
+		asked.clear();
+		page.run(
+		    "new Promise((done) => { const f = document.createElement('iframe'); f.onload = done; f.srcdoc = `<script>"
+		    "onmessage = () => { alert('frame'); for (const to of ['', '_blank']) { const a ="
+		    " document.createElement('a'); a.href = 'https://example.com/frame'; a.target = to;"
+		    " document.body.append(a); a.click() } }<\\/script>`; document.body.append(f); window.inner = f })");
+		page.clickOnly("inner.contentWindow.postMessage('go', '*')");
+		harness::pump(1000);
+		check(links.empty() && asked.empty(), "a frame in the page asks for nothing", links.empty() ? "" : links[0]);
+	} else skip("frames: the web view doesn't tell them apart");
+	if (harness::hasClipboardToItself()) {
+		const std::string copy = "(() => { const t = document.createElement('textarea'); t.value = 'copied';"
+		                         " document.body.append(t); t.select(); const done = document.execCommand('copy');"
+		                         " t.remove(); return done })()";
+		harness::pump(6000);
+		same(page.run(copy), "false", "a page can't copy on its own");
+		same(page.click("say('=' + " + copy + ")"), "true", "but on a click");
+		same(page.click("navigator.clipboard.writeText('x').then(() => say('=ok'), (e) => say('=' + e))"), "ok",
+		    "with the new function, too");
+	} else skip("clipboard: the user's");
+	links.clear();
 	harness::pump(6000); // a click counts for some seconds
 	page.run("(window.open('https://example.com/popup'), 0)");
 	harness::pump(500);
@@ -552,7 +737,7 @@ void testDialogs(bool canReplaceFileDialog) {
 
 	if (canReplaceFileDialog) { // closed while a dialog is open
 		later = true;
-		harness::click(*page.view, replaced(pick, "MANY", "false"));
+		page.clickOnly(replaced(pick, "MANY", "false"));
 		check(waitFor([&] { return bool(openLater); }), "a file dialog is open");
 		page.view.reset();
 		harness::pump(50);
@@ -560,6 +745,42 @@ void testDialogs(bool canReplaceFileDialog) {
 		check(true, "closed with an open dialog, answered later");
 	}
 	page.view.reset();
+
+	// each dialog's function may close the view it was called for
+	for (const std::string what : {"link", "save", "message", "files"}) {
+		if (what == "files" && !canReplaceFileDialog) continue;
+		Page closing;
+		const std::vector<char> own(1000, 'x'); // what the function brings along must live until it returns
+		size_t alive = 0;
+		const auto close = [&closing, &alive, own] {
+			closing.view.reset();
+			alive = size_t(std::count(own.begin(), own.end(), 'x'));
+		};
+		auto &d = closing.options.dialogs;
+		d.openLink = [close](const std::string &) { close(); };
+		d.saveFile = [close](const std::string &, const std::function<void(fs::path)> &done) {
+			close();
+			done("/nowhere/at all");
+		};
+		d.message = [close](PageDialogs::Kind, const std::string &, const std::string &,
+		                const std::function<void(std::optional<std::string>)> &done) {
+			close();
+			done("late");
+		};
+		d.openFiles = [close](bool, bool, const std::function<void(PageDialogs::Files)> &done) {
+			close();
+			done({});
+		};
+		closing.open();
+		closing.view->attach(parent);
+		closing.clickOnly(what == "link"      ? anchor("https://example.com/x", "")
+		                  : what == "save"    ? save
+		                  : what == "message" ? "alert('x')"
+		                                      : replaced(pick, "MANY", "false"));
+		waitFor([&] { return alive > 0; }, 5000);
+		harness::pump(200);
+		check(alive == 1000 && !closing.view, "closed from inside its dialog: " + what);
+	}
 	harness::closeParent(parent);
 }
 
@@ -617,6 +838,7 @@ int main(int argc, char **argv) {
 	temporary = fs::temp_directory_path() / ("wclap-webview-test-" + std::to_string(now));
 	fs::create_directories(temporary);
 	testCore();
+	testLimits();
 	if (!harness::start()) {
 		std::printf("FAIL no display\n");
 		return 1;
@@ -636,10 +858,14 @@ int main(int argc, char **argv) {
 	part("files", testFiles);
 	part("messages", testMessages);
 	part("privileges", testPrivileges);
+	part("sharedworld", testSharedWorld);
 	part("origins", testOrigins);
 	part("windows", testWindows);
 	part("isolation", testIsolation);
-	part("dialogs", [&] { testDialogs(fileDialog); });
+	part("dialogs", [&] {
+		if (harness::canInput()) testDialogs(fileDialog);
+		else skip("dialogs: need a person's click");
+	});
 	part("look", testLook);
 	part("copies", [&] {
 		if (library.empty()) return skip("two copies of the code: only macOS shares class names");

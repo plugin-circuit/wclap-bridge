@@ -13,8 +13,12 @@ bool start();
 void *openParent(int width, int height);
 void closeParent(void *parent);
 void pump(int milliseconds);
-// Runs code in the page as if the user had clicked there
-void click(PageView &view, const std::string &js);
+// A click of the mouse in the page's empty corner, as the system reports it
+void input(PageView &view);
+// Runs code in the page as the engine does for a click. Without input() before it, that is a click the page made up.
+void run(PageView &view, const std::string &js);
+bool canInput();                              // false: input() does nothing
+bool kill(PageView &view);                    // ends the page's process; false if it can't
 bool hasParent(PageView &view, void *parent); // null: none
 struct Size {
 	int width, height;
@@ -23,12 +27,15 @@ struct Size {
 Size sizeOf(PageView &view);
 bool isVisible(PageView &view); // apart from its parent
 
-bool isolates(); // whether the web view can isolate our pages
+bool isolates();             // whether the web view can isolate our pages
+bool tellsFrames();          // whether it tells which frame asks for something
+bool hasClipboardToItself(); // false on a system somebody works on
 
 // The rest returns -1 where it can't be tested without a person
 // Presses and releases a key in the page: how many of the two events the host got
 int unusedKeys(PageView &view, void *parent, char key);
-int transparent(PageView &view); // 1 if nothing is drawn where the page draws nothing
+int quarantined(const std::string &file); // marked as from the web
+int transparent(PageView &view);          // 1 if nothing is drawn where the page draws nothing
 int grantsPointerLock(PageView &view);
 // Loads two copies of our code: 1 if both work and share no class
 int copies(const std::string &library, void *parent);

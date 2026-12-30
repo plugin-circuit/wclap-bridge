@@ -2,11 +2,14 @@
 
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <dlfcn.h>
 #include <filesystem>
+#include <csignal>
 #include <set>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <vector>
 
@@ -74,7 +77,35 @@ void pump(int milliseconds) {
 			[NSApp sendEvent:event];
 	}
 }
-void click(PageView &view, const std::string &js) { // WebKit takes an app's script for a click
+void input(PageView &view) {
+	auto *page = web(view);
+	for (const auto type : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) {
+		auto *event = [NSEvent mouseEventWithType:type
+		                                 location:NSMakePoint(2, 2)
+		                            modifierFlags:0
+		                                timestamp:NSProcessInfo.processInfo.systemUptime
+		                             windowNumber:page.window.windowNumber
+		                                  context:nil
+		                              eventNumber:0
+		                               clickCount:1
+		                                 pressure:1];
+		if (type == NSEventTypeLeftMouseDown) [page mouseDown:event];
+		else [page mouseUp:event];
+	}
+}
+bool canInput() { return true; }
+bool kill(PageView &view) {
+	const SEL process = NSSelectorFromString(@"_webProcessIdentifier");
+	if (![web(view) respondsToSelector:process]) return false;
+	const auto number = reinterpret_cast<pid_t (*)(id, SEL)>(objc_msgSend)(web(view), process);
+	return number > 1 && ::kill(number, SIGKILL) == 0;
+}
+bool tellsFrames() { return true; }
+bool hasClipboardToItself() { return false; }
+int quarantined(const std::string &file) {
+	return getxattr(file.c_str(), "com.apple.quarantine", nullptr, 0, 0, 0) > 0;
+}
+void run(PageView &view, const std::string &js) { // WebKit takes an app's script for a click
 	[web(view) evaluateJavaScript:@(js.c_str()) completionHandler:nil];
 }
 bool hasParent(PageView &view, void *parent) { return web(view).superview == (__bridge NSView *)parent; }

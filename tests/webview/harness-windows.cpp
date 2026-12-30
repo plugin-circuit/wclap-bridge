@@ -46,7 +46,13 @@ void pump(int milliseconds) {
 		Sleep(1);
 	} while (std::chrono::steady_clock::now() < end);
 }
-void click(PageView &view, const std::string &js) { // the debugger's protocol can do it as the user
+void input(PageView &) {}
+bool canInput() { return false; } // Windows' own list of what was pressed can't be made up
+bool kill(PageView &) { return false; }
+bool tellsFrames() { return true; }
+bool hasClipboardToItself() { return false; }
+int quarantined(const std::string &) { return -1; }
+void run(PageView &view, const std::string &js) { // the debugger's protocol can do it as the user
 	std::string text;
 	for (const char c : js) {
 		if (c == '"' || c == '\\') text += '\\';
@@ -65,7 +71,7 @@ static HWND windowOf(PageView &view, HWND parent) {
 		wchar_t name[64] = {};
 		GetClassNameW(window, name, 64);
 		auto &s = *reinterpret_cast<Search *>(data);
-		if (std::wstring{name} == L"WclapPageView") s.found = window;
+		if (std::wstring{name}.rfind(L"WclapPageView_", 0) == 0) s.found = window;
 		return !s.found;
 	};
 	if (parent) EnumChildWindows(parent, look, reinterpret_cast<LPARAM>(&search));

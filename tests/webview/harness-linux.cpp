@@ -41,7 +41,29 @@ void pump(int milliseconds) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	} while (std::chrono::steady_clock::now() < end);
 }
-void click(PageView &view, const std::string &js) { // WebKit takes an app's script for a click
+void input(PageView &view) {
+	auto *widget = GTK_WIDGET(web(view));
+	auto *mouse = gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_display_get_default()));
+	for (const auto type : {GDK_BUTTON_PRESS, GDK_BUTTON_RELEASE}) {
+		auto *event = gdk_event_new(type);
+		event->button.window = GDK_WINDOW(g_object_ref(gtk_widget_get_window(widget)));
+		event->button.x = 2;
+		event->button.y = gtk_widget_get_allocated_height(widget) - 2;
+		event->button.button = 1;
+		gdk_event_set_device(event, mouse);
+		gtk_widget_event(widget, event);
+		gdk_event_free(event);
+	}
+}
+bool canInput() { return true; }
+bool kill(PageView &view) {
+	webkit_web_view_terminate_web_process(web(view));
+	return true;
+}
+bool tellsFrames() { return false; }
+bool hasClipboardToItself() { return true; } // the virtual display's
+int quarantined(const std::string &) { return -1; }
+void run(PageView &view, const std::string &js) { // WebKit takes an app's script for a click
 	webkit_web_view_evaluate_javascript(web(view), js.c_str(), -1, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 bool hasParent(PageView &view, void *parent) {
