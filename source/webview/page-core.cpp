@@ -201,6 +201,27 @@ std::optional<std::string> decodePagePath(std::string_view requestPath) {
 	return path;
 }
 
+std::optional<std::filesystem::path> pageSaveTarget(const std::filesystem::path &target, std::string &why) {
+	std::error_code error;
+	const auto there = std::filesystem::symlink_status(target, error);
+	// not found, or not to be seen: then writing tells why
+	if (!std::filesystem::exists(there)) return target;
+	const auto file = std::filesystem::is_symlink(there) ? std::filesystem::canonical(target, error) : target;
+	if (std::filesystem::is_symlink(there) && error) why = "It is a link that leads nowhere.";
+	else if (std::filesystem::is_regular_file(file, error)) return file;
+	else why = "There is something of that name that isn't a file.";
+	return {};
+}
+
+std::string pageDialogText(std::string_view text, size_t most) {
+	size_t end = std::min<size_t>(text.size(), most), lines = 0;
+	for (size_t i = 0; i < end; ++i)
+		if (text[i] == '\n' && ++lines == 30) end = i;
+	if (end == text.size()) return std::string{text};
+	while (end && (text[end] & 0xc0) == 0x80) --end; // not inside a character
+	return std::string{text.substr(0, end)} + "\xe2\x80\xa6";
+}
+
 PageCore::PageCore(PageOptions o, const std::string &scheme, const std::string &hostSuffix)
     : options(std::move(o)), origin(scheme + "://" + pageHostName(options.pluginId) + hostSuffix) {
 	const std::string start = encodeUrl(options.start);
@@ -290,8 +311,8 @@ void PageCore::receiveFromScript(std::string_view text) {
 			options.receive(data.data(), data.size());
 	} else if (kind == 'd') {
 		const auto line = text.find('\n');
-		downloadUrl = text.substr(0, line);
-		downloadName = line == std::string_view::npos ? "" : text.substr(line + 1);
+		downloads.emplace_back(text.substr(0, line), line == std::string_view::npos ? "" : text.substr(line + 1));
+		if (downloads.size() > size_t(PageRequests::savesPerInput)) downloads.pop_front();
 	} else if (kind == 'u' && userInput) {
 		userInput();
 	} else if (kind == 'e') {
@@ -303,15 +324,28 @@ void PageCore::receiveFromScript(std::string_view text) {
 	}
 }
 
-bool PageCore::isDownload(std::string_view url) const { return !url.empty() && url == downloadUrl; }
+bool PageCore::isDownload(std::string_view url) const {
+	return std::any_of(downloads.begin(), downloads.end(), [&](const auto &link) { return link.first == url; });
+}
 
 std::string PageCore::takeDownloadName(std::string_view url) {
-	const bool named = isDownload(url) && !downloadName.empty();
-	downloadUrl.clear();
-	if (named) return downloadName;
+	const auto link =
+	    std::find_if(downloads.begin(), downloads.end(), [&](const auto &one) { return one.first == url; });
+	std::string given;
+	if (link != downloads.end()) {
+		given = link->second;
+		downloads.erase(link);
+	}
+	if (!given.empty()) return given;
 	const auto path = decodePagePath(url).value_or("");
 	const auto name = path.substr(path.rfind('/') + 1);
 	return name.empty() ? "download" : name;
+}
+
+std::string PageCore::notAskedToSave(const std::string &fileName) const {
+	const auto &name = options.pluginName.empty() ? options.pluginId : options.pluginName;
+	return "\"" + pageDialogText(fileName, 100) + "\" from " + name +
+	       " wasn't saved. Click in the plugin's window and export it again.";
 }
 
 bool PageCore::queue(const void *data, size_t size) {

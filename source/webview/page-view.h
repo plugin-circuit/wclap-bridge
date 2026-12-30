@@ -38,7 +38,8 @@ struct PageDialogs {
 };
 
 struct PageOptions {
-	std::string pluginId; // the page's origin is made from this: pages of different plugins share no storage
+	std::string pluginId;   // the page's origin is made from this: pages of different plugins share no storage
+	std::string pluginName; // for dialogs
 	// Where to start: a path (with ?query and #fragment) served by `fetch`, or an absolute URL
 	std::string start;
 	// The file for a request: a percent-encoded path starting with "/", with its query. Nothing: 404.

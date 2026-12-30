@@ -193,46 +193,103 @@ void testCore() {
 
 void testLimits() {
 	using Ask = PageRequests::Ask;
-	using Path = std::function<void(fs::path)>;
+	using Text = std::optional<std::string>;
 	const auto start = PageRequests::Clock::now();
 	const auto at = [&](double seconds) { return start + std::chrono::milliseconds(int(seconds * 1000)); };
-	const Path nothing = [](const fs::path &) {};
+	const std::function<void(PageDialogs::Files)> files = [](const auto &) {};
+	const std::function<void(Text)> text = [](const auto &) {};
 	{
 		PageRequests r;
-		check(!r.allows(Ask::link, at(0)) && !r.allows(Ask::save, at(0)) && !r.allows(Ask::openFiles, at(0)),
+		check(!r.allows(Ask::link, at(0)) && !r.allows(Ask::openFiles, at(0)) && !r.save([] {}, [] {}),
 		    "without the user's input no link, no file dialog");
 		r.userInput(at(1));
 		check(r.allows(Ask::link, at(2)) && !r.allows(Ask::link, at(2)), "one for each input");
 		r.userInput(at(3));
 		check(!r.allows(Ask::link, at(9)), "not long after it");
-		check(r.allows(Ask::save, at(30)), "but a file may take a while to make");
-		r.userInput(at(40));
-		check(!r.allows(Ask::save, at(101)), "though not for ever");
-	}
-	{
-		PageRequests r;
-		r.userInput(at(0));
-		check(r.allows(Ask::save, at(0)), "a dialog");
-		const auto first = r.add(nothing);
-		r.userInput(at(1));
-		check(!r.allows(Ask::save, at(1)) && !r.allows(Ask::message, at(1)), "only one at a time");
-		first("");
+		r.userInput(at(10));
+		check(r.allows(Ask::openFiles, at(10)), "a dialog");
+		const auto first = r.add(Ask::openFiles, files);
+		r.userInput(at(11));
+		check(!r.allows(Ask::link, at(11)) && !r.allows(Ask::message, at(11)), "only one at a time");
+		first({});
 		const auto now = PageRequests::Clock::now();
 		r.userInput(now);
-		check(!r.allows(Ask::save, now) && !r.allows(Ask::link, now), "a pause after a refusal");
-		check(r.allows(Ask::save, now + std::chrono::milliseconds(1500)), "then again");
-		r.add(nothing)("file");
-		check(r.allows(Ask::save, PageRequests::Clock::now() + std::chrono::seconds(1)),
-		    "agreeing to one allows another");
+		check(!r.allows(Ask::link, now), "a pause after a refusal");
+		check(r.allows(Ask::openFiles, now + std::chrono::milliseconds(1500)), "then again");
+		r.add(Ask::openFiles, files)({"file"});
+		check(r.allows(Ask::link, now + std::chrono::milliseconds(1500)), "agreeing to one allows another");
+	}
+	{ // saving
+		PageRequests r;
+		std::string did;
+		std::vector<std::function<void(fs::path)>> dialogs;
+		const auto save = [&](char name) {
+			return r.save(
+			    [&, name] {
+				    did += name;
+				    dialogs.push_back(r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})));
+			    },
+			    [&, name] { did += std::string("-") + name; });
+		};
+		const auto notice = [&] { r.notify([&] { did += '!'; }); };
+		r.userInput(at(0));
+		check(r.allows(Ask::link, at(0)) && save('a') && save('b') && save('c'), "a link and three files");
+		same(did, "a", "their dialogs come one after the other");
+		dialogs[0]("file");
+		same(did, "ab", "the next after the first");
+		notice();
+		dialogs[1]("");
+		same(did, "ab-c!", "cancelling drops those that wait, but no message");
+		check(!save('d'), "and those that come later");
+		notice();
+		same(did, "ab-c!", "one message for each input");
+		r.userInput();
+		check(save('e') && did.back() == 'e', "a new click works at once");
+		dialogs[2]("file");
+		did.clear();
+		r.add(Ask::message, text)({});
+		check(save('f'), "a no to a question isn't one to saving");
+		dialogs[3]("");
+		r.add(Ask::message, text)("");
+		check(save('g') && !save('h'), "a yes allows one again");
+		dialogs[4]("file");
+		r.userInput();
+		did.clear();
+		const auto question = r.add(Ask::alert, text);
+		int taken = 0;
+		for (int i = 0; i < 10; ++i) taken += save('x');
+		check(taken == 8 && did.empty(), "eight for each input, which wait for other dialogs", did);
+		question("");
+		same(did, "x", "until those are closed");
+		r.cancelAll();
+		check(did.size() == 1 + 7 * 2, "each is told when the page goes", did);
+	}
+	{ // files WebKit doesn't come with
+		PageDownloads d;
+		std::vector<std::string> missing, lost;
+		d.clicked("blob:a"), d.clicked("blob:b");
+		check(d.take("blob:b", false) && !d.empty(), "the last of two files clicked at once comes by itself");
+		d.check(missing, lost);
+		check(missing == std::vector<std::string>{"blob:a"} && lost.empty(), "the other is asked for again");
+		check(d.take("blob:a", true) && d.empty(), "and comes");
+		check(!d.take("blob:a", true) && d.take("blob:c", false), "not twice, but nothing else is refused");
+		d.clicked("blob:gone");
+		for (int i = 0; i < 100 && lost.empty(); ++i) d.check(missing, lost);
+		check(lost.size() == 1 && d.empty(), "in the end it is given up, and said");
 	}
 	PageRequests r;
 	int shown = 0;
 	for (int i = 0; i < 100; ++i) shown += r.allows(Ask::message, at(i));
 	check(shown == 3, "a few messages without input, not a hundred", std::to_string(shown));
-	r.add(std::function<void(std::optional<std::string>)>([](const auto &) {}), {}, true)("");
+	r.add(Ask::alert, text)("");
 	check(!r.allows(Ask::link), "closing an alert is no yes to anything");
 	r.userInput();
 	check(r.allows(Ask::message), "more after the next input");
+
+	same(pageDialogText("short\ntext"), "short\ntext", "a dialog's text");
+	same(pageDialogText("abc\xc3\xa9", 4), "abc\xe2\x80\xa6", "a long one is cut, not inside a character");
+	check(pageDialogText(std::string(100000, 'x')).size() < 2010 && pageDialogText(std::string(500, '\n')).size() < 40,
+	    "however long");
 
 	PageOptions options;
 	size_t got = 0;
@@ -658,9 +715,160 @@ void testDialogs(bool canReplaceFileDialog) {
 	               " a.download = ''; document.body.append(a); a.click() })()");
 	check(waitFor([&] { return asked.size() > 1; }), "nor one that isn't there");
 	same(content(target), "old", "the old file stays");
+
+	const auto downloads = [](const std::vector<std::pair<std::string, std::string>> &links) {
+		std::string js = "(() => { const a = document.createElement('a'); document.body.append(a);";
+		for (const auto &[name, href] : links) js += "a.download = '" + name + "'; a.href = " + href + "; a.click();";
+		return js + " })()";
+	};
+	const auto blob = [](const std::string &text) { return "URL.createObjectURL(new Blob(['" + text + "']))"; };
+	const std::string served = "'/files.html'";
+#ifndef _WIN32
+	// links, and who may read a file
+	const auto mode = [](const fs::path &file) { return int(fs::status(file).permissions()) & 0777; };
+	const auto real = temporary / "folder" / "real.txt", way = temporary / "folder" / "way.txt";
+	std::ofstream(real) << "old";
+	fs::permissions(real, fs::perms::owner_read | fs::perms::owner_write);
+	fs::create_symlink("real.txt", way);
+	for (const bool isBlob : {true, false}) {
+		const std::string what = isBlob ? "a blob" : "a served file", wanted = isBlob ? "new" : "x";
+		target = way;
+		page.clickOnly(downloads({{"way.txt", isBlob ? blob("new") : served}}));
+		check(
+		    waitFor([&] { return content(real) == wanted; }) && fs::is_symlink(way), what + " goes where a link leads");
+		check(mode(real) == 0600, "to be read by the same people", std::to_string(mode(real)));
+	}
+	target = temporary / "folder" / "nowhere.txt";
+	fs::create_symlink("gone/nowhere", target);
+	for (const auto &href : {blob("new"), served}) {
+		asked.clear();
+		page.clickOnly(downloads({{"nowhere.txt", href}}));
+		check(waitFor([&] { return asked.size() > 1; }) && asked[1].find("leads nowhere") != std::string::npos,
+		    "a link that leads nowhere is reported", asked.empty() ? "" : asked.back());
+	}
+	if (const char *small = std::getenv("WEBVIEW_TEST_SMALL_VOLUME")) { // of about 1 MB
+		target = fs::path{small} / "big.bin";
+		asked.clear();
+		page.clickOnly(downloads({{"big.bin", "URL.createObjectURL(new Blob([new Uint8Array(8 << 20)]))"}}));
+		check(waitFor([&] { return asked.size() > 1; }) && asked[1].find("couldn") != std::string::npos &&
+		          asked[1].find("999") == std::string::npos,
+		    "no room is reported", asked.empty() ? "" : asked.back());
+		std::printf("   %s\n", asked.back().c_str());
+		check(!fs::exists(target), "and leaves no half file");
+	} else skip("no room: needs WEBVIEW_TEST_SMALL_VOLUME");
+#endif
+	{ // several files of one click, the first dialog still open
+		std::vector<std::pair<std::string, std::function<void(fs::path)>>> open;
+		const auto usual =
+		    std::exchange(dialogs.saveFile, [&](const std::string &name, std::function<void(fs::path)> done) {
+			    open.emplace_back(name, std::move(done));
+		    });
+		Page several;
+		several.options.dialogs = dialogs;
+		several.files["/files.html"] = "x";
+		several.files["/other.txt"] = "y";
+		several.open();
+		several.view->attach(parent);
+		several.view->setVisible(true);
+		const auto folder = temporary / "folder";
+		reply = {};
+		links.clear();
+		several.clickOnly("(() => { confirm('Really?'); window.open('https://example.com/help'); })()");
+		harness::pump(300);
+		harness::run(*several.view,
+		    downloads({{"a.wav", blob("a")}, {"b.mid", blob("b")}, {"c.txt", served}, {"d.txt", "'/other.txt'"}}));
+		waitFor([&] { return !open.empty(); });
+		harness::pump(700);
+		check(open.size() == 1, "four files, one dialog", std::to_string(open.size()));
+		std::string names;
+		for (size_t i = 0; i < 4 && waitFor([&] { return open.size() > i; }, 5000); ++i) {
+			names += open[i].first + " ";
+			open[i].second(folder / open[i].first);
+		}
+		// the web view decides in which order they start
+		check(names.size() == 24 && names.find("a.wav") != std::string::npos &&
+		          names.find("b.mid") != std::string::npos && names.find("c.txt") != std::string::npos &&
+		          names.find("d.txt") != std::string::npos,
+		    "then the others, after a no to a question", names);
+		check(waitFor(
+		          [&] {
+			          return content(folder / "a.wav") == "a" && content(folder / "b.mid") == "b" &&
+			                 content(folder / "c.txt") == "x" && content(folder / "d.txt") == "y";
+		          },
+		          5000),
+		    "all of them saved");
+		open.clear();
+		several.clickOnly(downloads({{"a", blob("a")}, {"b", blob("b")}}));
+		waitFor([&] { return !open.empty(); });
+		harness::pump(500);
+		if (!open.empty()) open[0].second({});
+		harness::pump(500);
+		check(open.size() == 1, "cancelling one drops the others", std::to_string(open.size()));
+		several.clickOnly(downloads({{"c", blob("c")}}));
+		check(waitFor([&] { return open.size() == 2; }, 5000), "and the next click works at once");
+		if (open.size() == 2) open[1].second({});
+		open.clear();
+		// as large as real ones: WebKit needs a moment until it has them
+		for (const std::string size : {"100000", "3000000", "50 << 20"}) {
+			std::string js = "(() => { for (const name of ['m', 'n']) { const a = document.createElement('a');"
+			                 " a.download = name; a.href = URL.createObjectURL(new Blob([new Uint8Array(" +
+			                 size + ")])); document.body.append(a); a.click() } })()";
+			several.clickOnly(js);
+			std::string got;
+			for (size_t i = 0; i < 2 && waitFor([&] { return open.size() > i; }, 10000); ++i) {
+				got += open[i].first;
+				open[i].second(folder / open[i].first);
+			}
+			const auto length = [&](const char *name) {
+				std::error_code none;
+				return fs::exists(folder / name, none) ? fs::file_size(folder / name, none) : 0;
+			};
+			check(waitFor([&] { return length("m") > 99999 && length("m") == length("n"); }, 10000) && got.size() == 2,
+			    "two files of " + size, got);
+			harness::pump(1200);
+			check(open.size() == 2, "each asked for once", std::to_string(open.size()));
+			fs::remove(folder / "m"), fs::remove(folder / "n");
+			open.clear();
+		}
+		several.clickOnly("(() => { const a = document.createElement('a'); a.download = 'loose';"
+		                  " a.href = URL.createObjectURL(new Blob(['x'])); a.click() })()");
+		check(waitFor([&] { return open.size() == 1; }, 5000), "a link outside of the document");
+		if (!open.empty()) open[0].second({});
+		harness::pump(300);
+		open.clear();
+		asked.clear();
+		const auto takenBack =
+		    "(() => { for (const name of ['p', 'q']) { const a = document.createElement('a'); a.download = name;"
+		    " a.href = URL.createObjectURL(new Blob([name])); document.body.append(a); a.click();"
+		    " URL.revokeObjectURL(a.href) } })()";
+		several.clickOnly(takenBack);
+		waitFor([&] { return open.size() + asked.size() == 2; }, 10000);
+		for (size_t i = 0; i < open.size(); ++i) open[i].second({});
+		harness::pump(300);
+		check(open.size() + asked.size() == 2, "a file the page takes back before it is read is saved or reported",
+		    asked.empty() ? std::to_string(open.size()) : asked[0]);
+		several.view.reset();
+		dialogs.saveFile = usual;
+	}
+	{
+		Page made; // nobody clicked here
+		made.options.dialogs = dialogs;
+		made.options.pluginName = "Test Synth";
+		made.open();
+		made.view->attach(parent);
+		made.view->setVisible(true);
+		asked.clear();
+		for (int i = 0; i < 3; ++i) harness::run(*made.view, save), harness::pump(300);
+		check(asked.size() == 1 && asked[0].find("\"my file.bin\" from Test Synth wasn't saved") == 1,
+		    "a file nobody clicked for: said once", asked.empty() ? "" : asked[0]);
+	}
+	reply = {};
+	fs::remove_all(temporary / "folder");
+	harness::pump(1100);
+
 	size_t files = 0;
 	for ([[maybe_unused]] const auto &file : fs::directory_iterator(temporary)) ++files;
-	check(files == 6, "nothing else is left over", std::to_string(files));
+	check(files == (canReplaceFileDialog ? 5 : 3), "nothing else is left over", std::to_string(files));
 	for (const auto *name : {"saved here.bin", "served.txt"}) {
 		if (const int mark = harness::quarantined((temporary / name).string()); mark < 0) skip("quarantine");
 		else check(mark == 1, std::string("marked as from a page: ") + name);
@@ -693,7 +901,6 @@ void testDialogs(bool canReplaceFileDialog) {
 	links.clear();
 	asked.clear();
 	harness::run(*page.view, anchor("https://example.com/made-up", ""));
-	harness::run(*page.view, save);
 	if (canReplaceFileDialog) harness::run(*page.view, replaced(pick, "MANY", "false"));
 	harness::pump(1000);
 	check(links.empty() && asked.empty(), "a click the page makes itself opens nothing", links.empty() ? "" : links[0]);

@@ -219,6 +219,7 @@ private:
 	const bool comReady;
 	PageRequests requests;
 	using Ask = PageRequests::Ask;
+	using Answer = std::optional<std::string>;
 	std::deque<std::function<void()>> questions; // for the user, each asked from a message of its own
 	std::set<int> hostKeys;                      // pressed ones the host got
 	HWND window = nullptr;
@@ -229,6 +230,7 @@ private:
 	Com<ICoreWebView2Controller> controller;
 	Com<ICoreWebView2> web;
 	ULONGLONG lastCrash = 0;
+	DWORD lastInput = 0;
 
 	static HINSTANCE module() { return reinterpret_cast<HINSTANCE>(&__ImageBase); }
 
@@ -500,12 +502,14 @@ private:
 		event->put_Response(answer.get());
 	}
 
-	// Whether the user pressed or moved something just now, and in our window: the script in the page says so, but
-	// Windows has to agree
-	bool isUserHere() const {
+	// Whether the user did something in our window: the script in the page says so, but Windows has to agree. Each
+	// input counts once, and also if we hear of it late, from a host that was busy.
+	bool isUserHere() {
 		LASTINPUTINFO last{sizeof(last), 0};
-		return GetForegroundWindow() == GetAncestor(window, GA_ROOT) && GetLastInputInfo(&last) &&
-		       GetTickCount() - last.dwTime < 1000;
+		if (GetForegroundWindow() != GetAncestor(window, GA_ROOT) || !GetLastInputInfo(&last)) return false;
+		if (last.dwTime == lastInput || GetTickCount() - last.dwTime > 30000) return false;
+		lastInput = last.dwTime;
+		return true;
 	}
 
 	void openLink(const std::string &url) {
@@ -524,22 +528,26 @@ private:
 	}
 
 	void askWhereToSave(ICoreWebView2DownloadStartingEventArgs *event) {
-		if (!requests.allows(Ask::save)) {
-			event->put_Cancel(TRUE);
-			return;
-		}
 		const Com<ICoreWebView2DownloadStartingEventArgs> download{event};
 		Com<ICoreWebView2Deferral> deferral;
 		event->GetDeferral(deferral.out());
 		LPWSTR proposed = nullptr;
 		event->get_ResultFilePath(&proposed);
 		const auto name = narrow(std::filesystem::path{wide(take(proposed))}.filename().native());
-		const auto finish = requests.add<std::filesystem::path>([download, deferral](std::filesystem::path file) {
+		const std::function<void(std::filesystem::path)> answer = [download, deferral](std::filesystem::path file) {
 			if (file.empty()) download->put_Cancel(TRUE);
 			else download->put_ResultFilePath(file.c_str());
 			deferral->Complete();
+		};
+		if (requests.save([=, this] { showSaveDialog(name, answer); }, [=] { answer({}); })) return;
+		answer({});
+		requests.notify([=, this] {
+			showMessage(PageDialogs::Kind::alert, core->notAskedToSave(name), "",
+			    requests.add<Answer>(Ask::alert, [](Answer) {}));
 		});
-		later([this, name, finish] {
+	}
+	void showSaveDialog(const std::string &name, std::function<void(std::filesystem::path)> answer) {
+		later([this, name, finish = requests.add(Ask::save, std::move(answer))] {
 			if (const auto save = dialogs.saveFile) return save(name, finish); // a copy: it may close us
 			// This runs messages until the user is done, and the host may close us meanwhile: nothing of ours after it
 			std::filesystem::path file;
@@ -558,7 +566,6 @@ private:
 		});
 	}
 
-	using Answer = std::optional<std::string>;
 	void askMessage(ICoreWebView2ScriptDialogOpeningEventArgs *event) {
 		COREWEBVIEW2_SCRIPT_DIALOG_KIND type{};
 		event->get_Kind(&type);
@@ -579,27 +586,34 @@ private:
 		event->GetDeferral(deferral.out());
 		const auto question = take(text), proposal = take(initial);
 		const auto finish = requests.add<Answer>(
-		    [dialog, deferral](Answer answer) {
+		    kind == PageDialogs::Kind::alert ? Ask::alert : Ask::message, [dialog, deferral](Answer answer) {
 			    if (answer) {
 				    dialog->put_ResultText(wide(*answer).c_str());
 				    dialog->Accept();
 			    }
 			    deferral->Complete();
-		    },
-		    {}, kind == PageDialogs::Kind::alert);
-		later([this, kind, question, proposal, finish] {
+		    });
+		showMessage(kind, question, proposal, finish);
+	}
+	void showMessage(PageDialogs::Kind kind, const std::string &question, const std::string &proposal,
+	    std::function<void(Answer)> finish) {
+		later([=, this] {
 			if (const auto show = dialogs.message) return show(kind, question, proposal, finish); // a copy, as above
 			// Runs messages, as above
 			HWND parent = GetAncestor(window, GA_ROOT);
-			if (kind == PageDialogs::Kind::prompt) return finish(prompt(parent, question, proposal));
+			const auto &options = core->options;
+			const auto title = wide(options.pluginName.empty() ? options.pluginId : options.pluginName);
+			const auto text = pageDialogText(question);
+			if (kind == PageDialogs::Kind::prompt) return finish(prompt(parent, title, text, proposal));
 			const UINT buttons = kind == PageDialogs::Kind::alert ? MB_OK : MB_OKCANCEL;
-			const bool ok = MessageBoxW(parent, wide(question).c_str(), L"", buttons) == IDOK;
+			const bool ok = MessageBoxW(parent, wide(text).c_str(), title.c_str(), buttons) == IDOK;
 			finish(ok ? Answer{""} : Answer{});
 		});
 	}
 
 	// Windows has no dialog with a text field: a template for one, in the layout DialogBoxIndirectParam documents
-	static Answer prompt(HWND parent, const std::string &question, const std::string &proposal) {
+	static Answer prompt(
+	    HWND parent, const std::wstring &title, const std::string &question, const std::string &proposal) {
 		std::vector<WORD> data;
 		const auto text = [&](std::wstring_view t) {
 			data.insert(data.end(), t.begin(), t.end());
@@ -618,7 +632,7 @@ private:
 		put(DLGTEMPLATE{
 		    DS_MODALFRAME | DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 4, 0, 0, 220, 82});
 		data.insert(data.end(), {0, 0}); // no menu, the usual class
-		text(L"");
+		text(title);
 		data.push_back(9);
 		text(L"Segoe UI");
 		item(SS_LEFT | SS_NOPREFIX, 8, 8, 204, 28, words, label);

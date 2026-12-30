@@ -233,8 +233,14 @@ private:
 
 	API_AVAILABLE(macos(11.3)) WKNavigationActionPolicy download(NSURL *url) {
 		const auto text = string(url.absoluteString);
+		if (!core->isServed(text)) {
+			if (PageDownloads::isOurs(text)) {
+				downloads.clicked(text);
+				if (!std::exchange(checking, true)) checkLater(delegate);
+			}
+			return WKNavigationActionPolicyDownload;
+		}
 		auto *name = string(core->takeDownloadName(text));
-		if (!core->isServed(text)) return WKNavigationActionPolicyDownload;
 		// WebKit's downloads know nothing of our scheme
 		const auto page = core;
 		saveFile(name, ^(NSURL *target) {
@@ -243,16 +249,27 @@ private:
 			if (page->closed) return;
 			if (response.status != 200) return notSaved(target, nil);
 			NSError *error = nil;
-			auto *file = placeFor(target, &error);
+			auto *asked = target;
+			target = behind(target, &error);
+			auto *file = target ? placeFor(target, &error) : nil;
 			auto *data = [NSData dataWithBytes:response.body.data() length:response.body.size()];
 			if (!file || ![data writeToURL:file options:0 error:&error] || !putInPlace(file, target, &error))
-				notSaved(target, error);
+				notSaved(asked, error);
 		});
 		return WKNavigationActionPolicyCancel;
 	}
 
 	// Files are written apart, and take the place of the old one in one step when they are complete. The system has
 	// folders for that, on the same volume, also for a host in a sandbox, which may write to no other file.
+	static NSURL *behind(NSURL *target, NSError **error) {
+		std::string why;
+		if (const auto file = pageSaveTarget(target.fileSystemRepresentation, why))
+			return [NSURL fileURLWithPath:string(file->native())];
+		*error = [NSError errorWithDomain:NSCocoaErrorDomain
+		                             code:NSFileWriteInvalidFileNameError
+		                         userInfo:@{NSLocalizedDescriptionKey : string(why)}];
+		return nil;
+	}
 	static NSURL *placeFor(NSURL *target, NSError **error) {
 		auto *folder = [[NSFileManager defaultManager] URLForDirectory:NSItemReplacementDirectory
 		                                                      inDomain:NSUserDomainMask
@@ -270,12 +287,11 @@ private:
 		};
 		bool done = [file setResourceValue:origin forKey:NSURLQuarantinePropertiesKey error:error];
 		struct stat old;
-		if (done && lstat(target.fileSystemRepresentation, &old) != 0) {
+		if (done && !behind(target, error)) done = false; // something else came there in the meantime
+		else if (done && lstat(target.fileSystemRepresentation, &old) != 0) {
 			done = [files moveItemAtURL:file toURL:target error:error];
-		} else if (done && S_ISDIR(old.st_mode)) {
-			done = false; // what is in there isn't ours to remove
-			*error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError userInfo:nil];
 		} else if (done) {
+			chmod(file.fileSystemRepresentation, old.st_mode & 0777); // who may read it stays as it was
 			done = [files replaceItemAtURL:target
 			                 withItemAtURL:file
 			                backupItemName:nil
@@ -288,25 +304,53 @@ private:
 	}
 	void notSaved(NSURL *target, NSError *error) {
 		auto *text = [NSString stringWithFormat:@"“%@” couldn’t be saved.", target.lastPathComponent];
-		if (error) text = [text stringByAppendingFormat:@"\n%@", error.localizedDescription];
-		message(PageDialogs::Kind::alert, text, nil, [](Answer) {});
+		// WebKit's own are numbers ("NSURLErrorDomain error -999" for a full disk)
+		if (error && ![error.domain isEqualToString:NSURLErrorDomain])
+			text = [text stringByAppendingFormat:@"\n%@", error.localizedDescription];
+		requests.tell([=, this] { message(PageDialogs::Kind::alert, text, nil, [](Answer) {}); });
 	}
 
 	// WebKit's own downloads (of blobs, say). They go on if our view is closed: the download keeps its delegate.
-	static constexpr char kDelegate = 0, kTarget = 0, kFile = 0;
+	static constexpr char kDelegate = 0, kTarget = 0, kFile = 0, kAgain = 0;
 	API_AVAILABLE(macos(11.3)) static void follow(WKDownload *download, id delegate) {
 		objc_setAssociatedObject(download, &kDelegate, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 		download.delegate = delegate;
 	}
+	PageDownloads downloads;
+	bool checking = false;
+	API_AVAILABLE(macos(11.3)) static void checkLater(id delegate) {
+		dispatch_after(
+		    dispatch_time(DISPATCH_TIME_NOW, PageDownloads::again * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			    if (auto *owner = ownerOf(delegate)) owner->check(delegate);
+		    });
+	}
+	API_AVAILABLE(macos(11.3)) void check(id delegate) {
+		std::vector<std::string> missing, lost;
+		downloads.check(missing, lost);
+		checking = !downloads.empty();
+		if (checking) checkLater(delegate);
+		for (const auto &url : missing)
+			[view startDownloadUsingRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:string(url)]]
+			              completionHandler:^(WKDownload *download) {
+				              objc_setAssociatedObject(download, &kAgain, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+				              follow(download, delegate);
+			              }];
+		if (!lost.empty()) tellNotAsked(string(core->takeDownloadName(lost[0])));
+	}
 	API_AVAILABLE(macos(11.3)) void save(WKDownload *download, NSString *name, void (^handler)(NSURL *)) {
+		const auto url = string(download.originalRequest.URL.absoluteString);
+		if (!downloads.take(url, objc_getAssociatedObject(download, &kAgain) != nil)) return handler(nil);
+		if (core->isDownload(url)) name = string(core->takeDownloadName(url));
 		const auto page = core;
 		saveFile(name, ^(NSURL *target) {
 			NSError *error = nil;
+			auto *asked = target;
+			if (target) target = behind(target, &error);
 			auto *file = target ? placeFor(target, &error) : nil;
 			objc_setAssociatedObject(download, &kTarget, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 			objc_setAssociatedObject(download, &kFile, file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 			handler(file); // nil: cancelled
-			if (error && !page->closed) notSaved(target, error);
+			if (error && !page->closed) notSaved(asked, error);
 		});
 	}
 	API_AVAILABLE(macos(11.3)) static void ended(WKDownload *download, MacPageView *owner, NSError *error) {
@@ -329,6 +373,7 @@ private:
 
 	PageRequests requests;
 	using Ask = PageRequests::Ask;
+	using Answer = std::optional<std::string>;
 
 	void showPanel(NSSavePanel *panel) {
 		// not a sheet, which hosts' floating windows may not take, but above them
@@ -344,12 +389,12 @@ private:
 		};
 		if (const auto open = dialogs.openFiles) // a copy: it may close us
 			return open(parameters.allowsMultipleSelection, parameters.allowsDirectories,
-			    requests.add<PageDialogs::Files>(answer));
+			    requests.add<PageDialogs::Files>(Ask::openFiles, answer));
 		auto *panel = [NSOpenPanel openPanel];
 		panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
 		panel.canChooseDirectories = parameters.allowsDirectories;
 		panel.canChooseFiles = YES;
-		auto finish = requests.add<PageDialogs::Files>(answer, [panel] { [panel cancel:nil]; });
+		auto finish = requests.add<PageDialogs::Files>(Ask::openFiles, answer, [panel] { [panel cancel:nil]; });
 		showPanel(panel);
 		[panel beginWithCompletionHandler:^(NSModalResponse response) {
 			PageDialogs::Files files;
@@ -360,15 +405,24 @@ private:
 	}
 
 	void saveFile(NSString *name, void (^handler)(NSURL *)) {
-		if (!requests.allows(Ask::save)) return handler(nil);
-		const auto answer = [handler](std::filesystem::path file) {
+		const std::function<void(std::filesystem::path)> answer = [handler](std::filesystem::path file) {
 			handler(file.empty() ? nil : [NSURL fileURLWithPath:string(file.native())]);
 		};
-		if (const auto save = dialogs.saveFile) return save(string(name), requests.add<std::filesystem::path>(answer));
+		if (requests.save([=, this] { showSavePanel(name, answer); }, [=] { answer({}); })) return;
+		answer({});
+		tellNotAsked(name);
+	}
+	void tellNotAsked(NSString *name) {
+		requests.notify([=, this] {
+			message(PageDialogs::Kind::alert, string(core->notAskedToSave(string(name))), nil, [](Answer) {});
+		});
+	}
+	void showSavePanel(NSString *name, std::function<void(std::filesystem::path)> answer) {
+		if (const auto save = dialogs.saveFile) return save(string(name), requests.add(Ask::save, answer));
 		auto *panel = [NSSavePanel savePanel];
 		panel.nameFieldStringValue = name;
 		panel.canCreateDirectories = YES;
-		auto finish = requests.add<std::filesystem::path>(answer, [panel] { [panel cancel:nil]; });
+		auto finish = requests.add(Ask::save, answer, [panel] { [panel cancel:nil]; });
 		showPanel(panel);
 		[panel beginWithCompletionHandler:^(NSModalResponse response) {
 			finish(response == NSModalResponseOK ? std::filesystem::path{panel.URL.fileSystemRepresentation}
@@ -376,7 +430,6 @@ private:
 		}];
 	}
 
-	using Answer = std::optional<std::string>;
 	void ask(PageDialogs::Kind kind, NSString *text, NSString *defaultAnswer, WKFrameInfo *frame,
 	    std::function<void(Answer)> answer) {
 		if (!frame.mainFrame || !requests.allows(Ask::message)) return answer({});
@@ -384,11 +437,12 @@ private:
 	}
 	void message(PageDialogs::Kind kind, NSString *text, NSString *defaultAnswer, std::function<void(Answer)> answer) {
 		const bool isAlert = kind == PageDialogs::Kind::alert;
+		const auto type = isAlert ? Ask::alert : Ask::message;
 		if (const auto show = dialogs.message)
-			return show(kind, string(text), string(defaultAnswer), requests.add<Answer>(answer, {}, isAlert));
+			return show(kind, string(text), string(defaultAnswer), requests.add<Answer>(type, answer));
 		if (!view.window) return answer({});
 		auto *alert = [[NSAlert alloc] init];
-		alert.messageText = text;
+		alert.messageText = string(pageDialogText(string(text)));
 		[alert addButtonWithTitle:@"OK"];
 		if (!isAlert) [alert addButtonWithTitle:@"Cancel"];
 		NSTextField *field = nil;
@@ -400,7 +454,7 @@ private:
 		}
 		NSWindow *parent = view.window;
 		auto finish = requests.add<Answer>(
-		    answer, [parent, alert] { [parent endSheet:alert.window returnCode:NSModalResponseCancel]; }, isAlert);
+		    type, answer, [parent, alert] { [parent endSheet:alert.window returnCode:NSModalResponseCancel]; });
 		[alert beginSheetModalForWindow:parent
 		              completionHandler:^(NSModalResponse response) {
 			              const bool ok = response == NSAlertFirstButtonReturn;

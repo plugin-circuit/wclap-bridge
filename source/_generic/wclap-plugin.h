@@ -1161,6 +1161,7 @@ private:
 	bool gui_create(const char *api, bool isFloating) {
 		wclap_bridge::PageOptions page;
 		page.pluginId = clapPlugin.desc->id;
+		if (clapPlugin.desc->name) page.pluginName = clapPlugin.desc->name;
 		const auto &prefix = wclap_bridge::pluginIdPrefix; // the host's, not the plugin's
 		if (page.pluginId.compare(0, prefix.size(), prefix) == 0) page.pluginId.erase(0, prefix.size());
 		page.start = pageStart();

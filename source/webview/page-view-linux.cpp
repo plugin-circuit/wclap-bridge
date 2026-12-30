@@ -153,14 +153,16 @@ public:
 		const IgnoreErrors ignore;
 		answerPoll({});
 		requests.cancelAll();
+		if (checking) g_source_remove(checking);
 		g_object_set_data(G_OBJECT(view), kOwner, nullptr);
 		g_signal_handlers_disconnect_by_data(view, this);
 		g_signal_handlers_disconnect_by_data(scripts, this);
 		webkit_web_view_stop_loading(view);
 		detach();
 		// Closed from inside one of its signals, WebKit still needs the view when that returns. The last reference ends
-		// it; GLib calls its own function then, as this code may be unloaded.
-		if (g_signal_get_invocation_hint(view)) g_idle_add_once(g_object_unref, view);
+		// it; only functions of GLib and GTK are called then, as this code may be unloaded.
+		if (g_signal_get_invocation_hint(view))
+			g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, G_SOURCE_FUNC(gtk_false), view, g_object_unref);
 		else {
 			gtk_widget_destroy(GTK_WIDGET(view));
 			g_object_unref(view);
@@ -219,6 +221,7 @@ private:
 	const PageDialogs &dialogs;
 	PageRequests requests;
 	using Ask = PageRequests::Ask;
+	using Answer = std::optional<std::string>;
 	WebKitUserContentManager *scripts = nullptr;
 	WebKitWebView *view = nullptr;
 	GtkWidget *plug = nullptr; // around the view while there is a parent
@@ -355,6 +358,13 @@ private:
 			saveServed(url);
 			return TRUE;
 		}
+		if (PageDownloads::isOurs(url) && core->isDownload(url)) {
+			downloads.clicked(url);
+			if (!checking)
+				checking = g_timeout_add(
+				    PageDownloads::again, G_SOURCE_FUNC(+[](LinuxPageView *self) { return self->check(); }), this);
+			return FALSE;
+		}
 		if (core->isOwnPage(url)) return FALSE;
 		for (const auto *inner : {"about:", "blob:", "data:"}) // frames; WebKit itself refuses data: for the window
 			if (url.rfind(inner, 0) == 0) return FALSE;
@@ -375,32 +385,82 @@ private:
 		return target.parent_path() /
 		       ("." + target.filename().string() + "." + std::to_string(g_random_int()) + ".part");
 	}
+	// Who may read a file stays as it was
+	static void keepPermissions(const std::filesystem::path &file, const std::filesystem::path &old) {
+		std::error_code none;
+		const auto status = std::filesystem::status(old, none);
+		if (std::filesystem::exists(status)) std::filesystem::permissions(file, status.permissions(), none);
+	}
 	static std::string putInPlace(const std::filesystem::path &file, const std::filesystem::path &target) {
 		std::error_code error, ignored;
+		keepPermissions(file, target);
 		std::filesystem::rename(file, target, error); // refuses a folder
 		if (error) std::filesystem::remove(file, ignored);
 		return error ? error.message() : "";
 	}
 	void notSaved(const std::filesystem::path &target, const std::string &why) {
 		const auto text = "\"" + target.filename().string() + "\" couldn't be saved." + (why.empty() ? "" : "\n" + why);
-		if (const auto show = dialogs.message) return show(PageDialogs::Kind::alert, text, "", [](const auto &) {});
+		requests.tell([=, this] { showAlert(text); });
+	}
+	void showAlert(const std::string &text) {
+		if (const auto show = dialogs.message) // a copy: it may close us
+			return show(PageDialogs::Kind::alert, text, "", requests.add<Answer>(Ask::alert, [](Answer) {}));
 		auto *dialog = gtk_message_dialog_new(
-		    nullptr, GtkDialogFlags(0), GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", text.c_str());
-		g_signal_connect(dialog, "response", G_CALLBACK(gtk_widget_destroy), nullptr);
+		    nullptr, GtkDialogFlags(0), GTK_MESSAGE_WARNING, GTK_BUTTONS_CLOSE, "%s", text.c_str());
+		using Finish = std::function<void(Answer)>;
+		auto *finish = new Finish(requests.add<Answer>(
+		    Ask::alert, [](Answer) {}, [dialog] { gtk_widget_destroy(dialog); })); // and with it `finish`
+		g_signal_connect_data(
+		    dialog, "response", G_CALLBACK(+[](GtkWidget *self, int, Finish *done) {
+			    const auto call = *done;
+			    gtk_widget_destroy(self);
+			    call({});
+		    }),
+		    finish, +[](gpointer done, GClosure *) { delete static_cast<Finish *>(done); }, GConnectFlags(0));
 		gtk_widget_show(dialog);
 	}
 
+	static constexpr const char *kAgain = "wclap-again";
+	PageDownloads downloads;
+	guint checking = 0;
+	gboolean check() {
+		std::vector<std::string> missing, lost;
+		downloads.check(missing, lost);
+		const bool more = !downloads.empty();
+		if (!more) checking = 0;
+		for (const auto &url : missing) {
+			auto *download = webkit_web_view_download_uri(view, url.c_str());
+			g_object_set_data(G_OBJECT(download), kAgain, download);
+			g_object_unref(download); // WebKit keeps it until it is done
+		}
+		if (!lost.empty()) tellNotAsked(core->takeDownloadName(lost[0])); // may close us
+		return more;
+	}
+	static std::string addressOf(WebKitDownload *download) {
+		auto *request = webkit_download_get_request(download);
+		const char *url = request ? webkit_uri_request_get_uri(request) : nullptr;
+		return url ? url : "";
+	}
 	static gboolean decideDestination(WebKitDownload *download, char *suggested, gpointer) {
 		auto *owner = ownerOf(webkit_download_get_web_view(download));
-		if (!owner) {
+		const auto url = addressOf(download);
+		if (!owner || !owner->downloads.take(url, g_object_get_data(G_OBJECT(download), kAgain))) {
 			webkit_download_cancel(download);
 			return TRUE;
 		}
 		g_object_ref(download);
-		owner->saveFile(suggested ? suggested : "download", [download](std::filesystem::path target) {
-			if (target.empty()) webkit_download_cancel(download);
-			else {
-				auto *saving = new Download{target, besides(target), ""};
+		const auto name = owner->core->isDownload(url) ? owner->core->takeDownloadName(url)
+		                  : suggested                  ? std::string{suggested}
+		                                               : "download";
+		owner->saveFile(name, [download](std::filesystem::path target) {
+			std::string why;
+			const auto behind = pageSaveTarget(target, why);
+			if (target.empty() || !behind) {
+				auto *view = ownerOf(webkit_download_get_web_view(download));
+				if (!behind && view) view->notSaved(target, why);
+				webkit_download_cancel(download);
+			} else {
+				auto *saving = new Download{*behind, besides(*behind), ""};
 				g_signal_connect(download, "failed",
 				    G_CALLBACK(+[](WebKitDownload *, GError *error, Download *d) { d->error = error->message; }),
 				    saving);
@@ -427,26 +487,36 @@ private:
 			const auto response = page->respond(url, "");
 			if (page->closed) return;
 			if (response.status != 200) return notSaved(target, "");
-			const auto file = besides(target);
+			std::string why;
+			const auto behind = pageSaveTarget(target, why);
+			if (!behind) return notSaved(target, why);
+			const auto file = besides(*behind);
 			std::ofstream stream(file, std::ios::binary);
+			if (stream) keepPermissions(file, *behind); // `errno` stays otherwise
 			stream.write(reinterpret_cast<const char *>(response.body.data()), std::streamsize(response.body.size()));
 			stream.close();
 			std::error_code ignored;
-			auto error = stream ? putInPlace(file, target) : std::string{g_strerror(errno)};
+			auto error = stream ? putInPlace(file, *behind) : std::string{g_strerror(errno)};
 			if (!stream) std::filesystem::remove(file, ignored);
 			if (!error.empty()) notSaved(target, error);
 		});
 	}
 
 	void saveFile(const std::string &name, std::function<void(std::filesystem::path)> answer) {
-		if (!requests.allows(Ask::save)) return answer({});
-		if (const auto save = dialogs.saveFile)
-			return save(name, requests.add<std::filesystem::path>(std::move(answer)));
+		if (requests.save([=, this] { showSaveDialog(name, answer); }, [=] { answer({}); })) return;
+		answer({});
+		tellNotAsked(name);
+	}
+	void tellNotAsked(const std::string &name) {
+		requests.notify([=, this] { showAlert(core->notAskedToSave(name)); });
+	}
+	void showSaveDialog(const std::string &name, std::function<void(std::filesystem::path)> answer) {
+		if (const auto save = dialogs.saveFile) return save(name, requests.add(Ask::save, std::move(answer)));
 		auto *dialog = gtk_file_chooser_native_new(nullptr, nullptr, GTK_FILE_CHOOSER_ACTION_SAVE, nullptr, nullptr);
 		gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog), name.c_str());
 		gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
 		using Finish = std::function<void(std::filesystem::path)>;
-		auto *finish = new Finish(requests.add<std::filesystem::path>(std::move(answer), [dialog] {
+		auto *finish = new Finish(requests.add(Ask::save, std::move(answer), [dialog] {
 			gtk_native_dialog_destroy(GTK_NATIVE_DIALOG(dialog));
 			g_object_unref(dialog); // and with it `finish`
 		}));
@@ -471,7 +541,7 @@ private:
 		if (!open) return FALSE;             // WebKit's own
 		g_object_ref(request);
 		open(webkit_file_chooser_request_get_select_multiple(request), false,
-		    requests.add<PageDialogs::Files>([request](PageDialogs::Files files) {
+		    requests.add<PageDialogs::Files>(Ask::openFiles, [request](PageDialogs::Files files) {
 			    std::vector<const char *> names;
 			    for (const auto &file : files) names.push_back(file.c_str());
 			    names.push_back(nullptr);
@@ -483,7 +553,6 @@ private:
 	}
 
 	gboolean ask(WebKitScriptDialog *dialog) {
-		using Answer = std::optional<std::string>;
 		const auto type = webkit_script_dialog_get_dialog_type(dialog);
 		if (type == WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM) { // a page can't keep the user
 			webkit_script_dialog_confirm_set_confirmed(dialog, TRUE);
@@ -500,14 +569,13 @@ private:
 		webkit_script_dialog_ref(dialog);
 		show(kind, webkit_script_dialog_get_message(dialog), initial ? initial : "",
 		    requests.add<Answer>(
-		        [dialog, kind](Answer answer) {
+		        kind == PageDialogs::Kind::alert ? Ask::alert : Ask::message, [dialog, kind](Answer answer) {
 			        if (kind == PageDialogs::Kind::confirm)
 				        webkit_script_dialog_confirm_set_confirmed(dialog, answer.has_value());
 			        if (kind == PageDialogs::Kind::prompt && answer)
 				        webkit_script_dialog_prompt_set_text(dialog, answer->c_str());
 			        webkit_script_dialog_unref(dialog); // the last one ends it
-		        },
-		        {}, kind == PageDialogs::Kind::alert));
+		        }));
 		return TRUE;
 	}
 
