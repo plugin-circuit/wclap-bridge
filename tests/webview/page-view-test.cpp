@@ -1,0 +1,654 @@
+// Opens pages in PageViews and checks what they can do, from inside the pages. See harness.h.
+#include "harness.h"
+#include "page-core.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <sstream>
+
+using namespace wclap_bridge;
+namespace fs = std::filesystem;
+
+namespace {
+
+int passed = 0, failed = 0, skipped = 0;
+void check(bool ok, const std::string &what, const std::string &got = {}) {
+	++(ok ? passed : failed);
+	if (!ok || std::getenv("VERBOSE"))
+		std::printf(
+		    "%s %s%s%s\n", ok ? "ok  " : "FAIL", what.c_str(), got.empty() ? "" : ": ", got.substr(0, 300).c_str());
+	std::fflush(stdout);
+}
+void same(const std::string &got, const std::string &wanted, const std::string &what) {
+	check(got == wanted, what, got == wanted ? got : "got \"" + got + "\", not \"" + wanted + "\"");
+}
+void skip(const std::string &what) {
+	++skipped;
+	std::printf("skip %s\n", what.c_str());
+}
+
+bool waitFor(const std::function<bool()> &done, int milliseconds = 20000) {
+	const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+	while (!done()) {
+		if (std::chrono::steady_clock::now() > end) return false;
+		harness::pump(5);
+	}
+	return true;
+}
+
+// A page that answers: run(js) sends code to it as a message and waits for the text it sends back
+const char *const kPage = R"html(<!doctype html><title>test</title><body><script>
+const say = (text) => window.parent.postMessage(new TextEncoder().encode(text), '*')
+const received = []
+window.addEventListener('message', async (event) => {
+	if (!(event.data instanceof ArrayBuffer)) return
+	const text = new TextDecoder().decode(event.data)
+	if (!text.startsWith('run:')) return received.push(event)
+	try { say('=' + await eval(text.slice(4))) } catch (e) { say('=error ' + e) }
+})
+say('hello')
+</script>)html";
+
+struct Page {
+	std::map<std::string, std::string> files{{"/index.html", kPage}};
+	std::vector<std::string> requests, messages;
+	std::function<void(const std::string &)> onMessage;
+	PageOptions options;
+	std::unique_ptr<PageView> view;
+
+	explicit Page(const std::string &id = "com.example.test", const std::string &start = "/index.html") {
+		options.pluginId = id;
+		options.start = start;
+		options.fetch = [this](const std::string &path) -> std::optional<PageResource> {
+			requests.push_back(path);
+			const auto decoded = decodePagePath(path);
+			const auto file = decoded ? files.find(*decoded) : files.end();
+			if (file == files.end()) return {};
+			return PageResource{{file->second.begin(), file->second.end()}, ""};
+		};
+		options.receive = [this](const unsigned char *data, size_t size) {
+			messages.emplace_back(reinterpret_cast<const char *>(data), size);
+			if (onMessage) onMessage(messages.back());
+		};
+	}
+	Page(const Page &) = delete;
+
+	bool open(const std::string &hello = "hello") {
+		view = PageView::create(options);
+		return view && waitFor([&] { return has(hello); });
+	}
+	bool has(const std::string &message) const {
+		return std::find(messages.begin(), messages.end(), message) != messages.end();
+	}
+	bool send(const std::string &data) { return view->send(data.data(), data.size()); }
+	std::string answer() {
+		std::string text = "(no answer)";
+		waitFor([&] {
+			for (auto m = messages.begin(); m != messages.end(); ++m) {
+				if (m->rfind('=', 0) != 0) continue;
+				text = m->substr(1);
+				messages.erase(m);
+				return true;
+			}
+			return false;
+		});
+		return text;
+	}
+	std::string run(const std::string &js) {
+		send("run:" + js);
+		return answer();
+	}
+	std::string click(const std::string &js) { // js says its result
+		harness::click(*view, js);
+		return answer();
+	}
+};
+
+std::string replaced(std::string text, const std::string &what, const std::string &with) {
+	return text.replace(text.find(what), what.size(), with);
+}
+
+fs::path temporary;
+
+void testCore() {
+	same(pageHostName("com.example.gain-2"), "com.example.gain-2", "plain id is the host name");
+	check(pageHostName("Com.example") != pageHostName("com.example"), "case makes another host");
+	check(pageHostName("a b") != pageHostName("a_b"), "replaced characters make another host");
+	for (const auto *id : {"", "...", "-", "a..b",
+	         "\xc3\xbc"
+	         "ber/plug:in",
+	         "x?y#z@evil.com:80"}) {
+		const auto host = pageHostName(id);
+		check(!host.empty() && host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") == std::string::npos &&
+		          host.find("..") == std::string::npos,
+		    std::string("valid host for \"") + id + "\"", host);
+	}
+	check(pageHostName(std::string(500, 'a')).size() < 254, "long id");
+
+	std::string bytes;
+	bool codes = true;
+	for (int i = 0; i < 300; ++i) {
+		std::vector<unsigned char> back;
+		codes = codes && decodeBase64(encodeBase64(bytes.data(), bytes.size()), back) &&
+		        std::string(back.begin(), back.end()) == bytes;
+		bytes += char(i * 7);
+	}
+	check(codes, "base64 there and back");
+	std::vector<unsigned char> none;
+	check(!decodeBase64("abc", none) && !decodeBase64("ab*=", none), "bad base64 refused");
+
+	same(decodePagePath("/ui/a%20b.html?x=1#y").value_or("-"), "/ui/a b.html", "path without query, decoded");
+	same(decodePagePath("/a%2520b").value_or("-"), "/a%20b", "decoded once");
+	same(decodePagePath("/a..b/..c/100%").value_or("-"), "/a..b/..c/100%", "dots in names");
+	for (const auto *bad : {"/../x", "/a/%2e%2e/x", "/a/..", "/a%5c..%5cx", "/a%00b", "/%2E./x", "..", "/a/..?x"})
+		check(!decodePagePath(bad), std::string("refused: ") + bad);
+
+	auto startOf = [](const char *start) {
+		PageOptions options;
+		options.pluginId = "id.a";
+		options.start = start;
+		return PageCore(options, "wclap", "").startUrl;
+	};
+	same(startOf("/ui/index.html"), "wclap://id.a/ui/index.html", "absolute start path");
+	same(startOf("//ui/index.html"), "wclap://id.a/ui/index.html", "start path with two slashes");
+	same(startOf("index.html?a=b#c"), "wclap://id.a/index.html?a=b#c", "query and fragment kept");
+	same(startOf("/a b/\xc3\xa9.html"), "wclap://id.a/a%20b/%C3%A9.html", "start path encoded");
+	same(startOf("https://example.com/x"), "https://example.com/x", "absolute URL");
+
+	PageOptions options;
+	options.pluginId = "id.a";
+	options.start = "/";
+	options.fetch = [](const std::string &) { return PageResource{{'0', '1', '2', '3', '4'}, "audio/wav"}; };
+	const auto core = std::make_shared<PageCore>(options, "wclap", "");
+	auto range = [&](const char *header) {
+		const auto r = core->respond("wclap://id.a/x", header);
+		return std::to_string(r.status) + " " + std::string(r.body.begin(), r.body.end());
+	};
+	same(range(""), "200 01234", "whole file");
+	same(range("bytes=1-2"), "206 12", "part");
+	same(range("bytes=3-"), "206 34", "part to the end");
+	same(range("bytes=3-99"), "206 34", "part past the end");
+	same(range("bytes=9-"), "200 01234", "part outside");
+	same(range("bytes=-"), "200 01234", "bad range");
+	check(core->respond("wclap://id.b/x", "").status == 404, "another plugin's address");
+	check(core->respond("wclap://id.a.evil/x", "").status == 404, "an address that only starts alike");
+	check(core->isOwnPage("wclap://id.a/other.html") && !core->isOwnPage("wclap://id.b/") &&
+	          !core->isOwnPage("https://id.a/") && !core->isOwnPage("about:blank"),
+	    "own pages");
+	check(PageCore::isExternal("HTTPS://a") && PageCore::isExternal("mailto:a@b") &&
+	          !PageCore::isExternal("file:///etc/passwd") && !PageCore::isExternal("javascript:1") &&
+	          !PageCore::isExternal("custom://x"),
+	    "links for the browser");
+}
+
+void testFiles() {
+	Page page("com.example.files", "/ui/start page.html?theme=dark&x=%26#knob");
+	page.files["/ui/start page.html"] = kPage;
+	const std::pair<const char *, const char *> types[] = {{"a.js", "text/javascript; charset=utf-8"},
+	    {"a.mjs", "text/javascript; charset=utf-8"}, {"a.css", "text/css; charset=utf-8"},
+	    {"a.json", "application/json; charset=utf-8"}, {"a.wasm", "application/wasm"}, {"a.svg", "image/svg+xml"},
+	    {"a.PNG", "image/png"}, {"a.woff2", "font/woff2"}, {"a.wav", "audio/wav"},
+	    {"a.unknown", "application/octet-stream"}, {"noext", "application/octet-stream"}};
+	for (const auto &[name, type] : types) page.files[std::string("/ui/") + name] = "x";
+	page.files["/ui/100% \xc3\xa9.txt"] = "percent";
+	page.files["/top.txt"] = "top";
+	page.files["/ui/mod.mjs"] = "export const value = '\xc3\xa9'";
+	page.files["/ui/empty.txt"] = "";
+	page.files["/ui/all.bin"].resize(300000);
+	for (size_t i = 0; i < 300000; ++i) page.files["/ui/all.bin"][i] = char(i * 31);
+	check(page.open(), "page with a space in its name opens");
+	same(page.run("location.search + location.hash"), "?theme=dark&x=%26#knob", "page sees its query and fragment");
+	for (const auto &[name, type] : types)
+		same(page.run(std::string("fetch('") + name + "').then((r) => r.headers.get('content-type'))"), type,
+		    std::string("type of ") + name);
+	auto text = [&](const std::string &url) { return page.run("fetch(" + url + ").then((r) => r.text())"); };
+	auto status = [&](const std::string &url) { return page.run("fetch(" + url + ").then((r) => r.status)"); };
+	same(text("encodeURIComponent('100% \xc3\xa9.txt')"), "percent", "encoded file name");
+	same(text("'/top.txt?v=2'"), "top", "absolute path with a query");
+	same(text("'../top.txt'"), "top", "relative path");
+	same(status("'empty.txt'") + text("'empty.txt'"), "200", "empty file");
+	same(status("'missing.txt'"), "404", "missing file");
+	same(status("'/%2e%2e/%2e%2e/etc/passwd'"), "404", "no way up");
+	same(status("'/..%2f..%2fetc/passwd'"), "404", "no way up, encoded");
+	same(page.run("import('./mod.mjs').then((m) => m.value)"), "\xc3\xa9", "module, UTF-8");
+	same(page.run("fetch('all.bin').then((r) => r.arrayBuffer()).then((b) => { const a = new Uint8Array(b);"
+	              " return a.length + ' ' + a.every((v, i) => v === (i * 31 & 255)) })"),
+	    "300000 true", "big binary file");
+	auto refused = [&](const std::string &url) {
+		return page.run("fetch(" + url + ").then((r) => r.ok ? 'got it' : 'refused', () => 'refused')");
+	};
+	same(refused("'file:///etc/passwd'"), "refused", "no local files");
+	same(refused("location.origin.replace('example.files', 'example.other') + '/index.html'"), "refused",
+	    "no other plugin's files");
+	same(page.run("isSecureContext"), "true", "secure context (clipboard, crypto)");
+
+	for (const auto *start : {"//index.html", "index.html"}) {
+		Page plain("com.example.files", start);
+		check(plain.open() && plain.requests.at(0) == "/index.html", std::string("start at ") + start);
+	}
+	Page data(
+	    "com.example.data", "data:text/html,<script>window.parent.postMessage(new Uint8Array([104,105]),'*')</script>");
+	check(data.open("hi"), "data: page");
+}
+
+void testMessages() {
+	Page page;
+	page.files["/frame.html"] =
+	    "<script>parent.postMessage(new Uint8Array([70]), '*'); parent.postMessage('frame ready', '*')</script>";
+	check(page.open(), "page opens without a parent");
+	check(page.messages.size() == 1, "nothing but the page's message");
+
+	page.run("received.length = 0");
+	std::string all;
+	for (int i = 0; i < 256; ++i) all += char(i);
+	page.send("");
+	page.send("x");
+	page.send(all);
+	same(page.run("received.map((e) => e.data.byteLength).join()"), "0,1,256", "sizes to the page");
+	same(page.run("new Uint8Array(received[2].data).every((v, i) => v === i)"), "true", "bytes to the page");
+	same(page.run("received.every((e) => e.source === window.parent && e.origin === window.origin &&"
+	              " e.data.constructor === ArrayBuffer && e instanceof MessageEvent)"),
+	    "true", "source, origin, ArrayBuffer of the page's own kind");
+	page.messages.clear();
+	page.run("(received[2].source.postMessage(received[2].data, received[2].origin), 0)");
+	check(waitFor([&] { return page.has(all); }), "a reply through event.source and event.origin arrives");
+
+	page.messages.clear();
+	page.run("(() => { const b = new Uint8Array([1,2,3,4,5,6,7,8]).buffer;"
+	         " for (const m of [b, new Uint8Array(b, 2, 3), new DataView(b, 6), new Uint16Array(b, 2, 1), new "
+	         "ArrayBuffer(0)])"
+	         " window.parent.postMessage(m, '*'); window.postMessage(b, '*', [b]) })()");
+	waitFor([&] { return page.messages.size() >= 6; });
+	std::string sizes;
+	for (const auto &m : page.messages)
+		sizes += std::to_string(m.size()) + (m.empty() ? "" : ":" + std::to_string(int(m[0]))) + " ";
+	same(sizes, "8:1 3:3 2:7 2:3 0 8:1 ", "ArrayBuffer, views and transferred ones to the plugin");
+
+	page.messages.clear();
+	same(
+	    page.run(
+	        "new Promise((done) => { const seen = []; window.addEventListener('message', (e) => {"
+	        " if (!e.isTrusted) return;"
+	        " seen.push(e.data instanceof ArrayBuffer ? 'binary' : e.data.a ? e.data.a.constructor === Array : e.data);"
+	        " if (e.data === 'end') done(seen.join()) });"
+	        " window.postMessage('text', '*'); window.postMessage({a: [1]}, '*');"
+	        " window.postMessage(new ArrayBuffer(2), '*'); window.postMessage('end', '*') })"),
+	    "text,true,end", "the page keeps its other messages, and doesn't get its binary ones back");
+	page.messages.clear();
+	page.run("(window.dispatchEvent(new MessageEvent('message',"
+	         " {data: new Uint8Array([9]).buffer, source: window, origin: window.origin})), 0)");
+	same(page.run("new Promise((done) => { window.addEventListener('message', (e) => e.data === 'frame ready' && "
+	              "done('ready'));"
+	              " const f = document.createElement('iframe'); f.src = '/frame.html'; document.body.append(f) })"),
+	    "ready", "a frame in the page loads");
+	harness::pump(100);
+	check(page.messages.empty(), "strings, objects, made-up events and frames' messages don't reach the plugin");
+
+	std::string big(3000000, 0);
+	for (size_t i = 0; i < big.size(); ++i) big[i] = char(i * 13 >> 3);
+	page.run("received.length = 0");
+	page.send(big);
+	page.run("(window.parent.postMessage(received[0].data, '*'), 0)");
+	check(waitFor([&] { return page.has(big); }), "3 MB there and back");
+
+	page.messages.clear();
+	page.run("received.length = 0");
+	for (int i = 0; i < 2000; ++i) page.send("n" + std::to_string(i));
+	same(page.run("received.length + ' ' + received.every((e, i) => new TextDecoder().decode(e.data) === 'n' + i)"),
+	    "2000 true", "2000 messages in order");
+	page.messages.clear();
+	page.run("(() => { for (let i = 0; i < 2000; ++i) say('p' + i) })()");
+	waitFor([&] { return page.messages.size() >= 2000; });
+	bool ordered = page.messages.size() == 2000;
+	for (size_t i = 0; ordered && i < 2000; ++i) ordered = page.messages[i] == "p" + std::to_string(i);
+	check(ordered, "2000 messages to the plugin in order");
+
+	Page early; // sent before the page is there: kept until it listens
+	early.files["/index.html"] = "<!doctype html><script type=module>window.addEventListener('message', (e) =>"
+	                             " e.data.byteLength && window.parent.postMessage(e.data, '*'))</script>";
+	early.view = PageView::create(early.options);
+	check(early.send("early") && waitFor([&] { return early.has("early"); }), "a message sent before the page listens");
+
+	page.messages.clear();
+	page.run("(setTimeout(() => location.reload()), 0)");
+	check(waitFor([&] { return page.has("hello"); }), "the page can reload");
+	same(page.run("1 + 1"), "2", "messages work after that");
+}
+
+void testPrivileges() {
+	Page page;
+	check(page.open(), "page opens");
+	same(page.run("typeof window.webkit?.messageHandlers?.wclap + ' ' + typeof window.chrome?.webview"),
+	    "undefined undefined", "no way to native code in the page");
+	same(page.run("(() => { const f = document.createElement('iframe'); document.body.append(f);"
+	              " const fresh = new Set(Object.getOwnPropertyNames(f.contentWindow));"
+	              " return Object.getOwnPropertyNames(window).filter((n) =>"
+	              " !fresh.has(n) && !/^(0|say|received|event|webkit|chrome)$/.test(n)).join() })()"),
+	    "", "no names of ours in the page");
+}
+
+void testOrigins() {
+	{
+		Page a("com.example.a"), b("com.example.b"), a2("com.example.a");
+		check(a.open() && b.open() && a2.open(), "three pages of two plugins at once");
+		const auto first = a.run("location.origin");
+		check(first != b.run("location.origin") && first.find("com.example.a") != std::string::npos,
+		    "an origin for each plugin", first);
+		same(a.run("(localStorage.clear(), localStorage.setItem('k', 'of a'), localStorage.getItem('k'))"), "of a",
+		    "localStorage works");
+		b.run("localStorage.removeItem('k')");
+		same(b.run("localStorage.getItem('k')"), "null", "another plugin doesn't see it");
+		std::string seen;
+		for (int i = 0; i < 100 && (seen = a2.run("localStorage.getItem('k')")) != "of a"; ++i) harness::pump(50);
+		same(seen, "of a", "the plugin's other instance does");
+		same(a.run("new Promise((done) => { const r = indexedDB.open('db', 1);"
+		           " r.onupgradeneeded = () => r.result.createObjectStore('s');"
+		           " r.onsuccess = () => done('ok'); r.onerror = () => done(String(r.error)) })"),
+		    "ok", "IndexedDB works");
+		same(b.run("indexedDB.databases().then((d) => d.length)"), "0", "and is separate");
+	}
+	Page later("com.example.a");
+	later.open();
+	same(later.run("localStorage.getItem('k')"), "of a", "storage stays when the GUI is closed");
+	later.run("localStorage.clear()");
+}
+
+void testWindows() {
+	void *one = harness::openParent(640, 480), *two = harness::openParent(640, 480);
+	Page page;
+	check(page.open(), "page opens");
+	check(harness::hasParent(*page.view, nullptr), "no parent yet");
+	check(page.view->attach(one) && harness::hasParent(*page.view, one), "attached");
+	page.view->setVisible(true);
+	page.view->setSize(500, 300);
+	check(waitFor([&] { return harness::sizeOf(*page.view) == harness::Size{500, 300}; }, 3000), "sized");
+	same(page.run(
+	         "new Promise((done) => { const at = Date.now(), look = () => { const s = innerWidth + 'x' + innerHeight;"
+	         " const pixels = innerWidth * devicePixelRatio + 'x' + innerHeight * devicePixelRatio;"
+	         " const right = s === '500x300' || pixels === '500x300';"
+	         " right || Date.now() - at > 5000 ? done(right ? 'right' : s) : setTimeout(look, 20) }; look() })"),
+	    "right", "the page has that size");
+	page.view->setVisible(false);
+	check(!harness::isVisible(*page.view), "hidden");
+	page.view->setVisible(true);
+	check(harness::isVisible(*page.view), "shown again");
+	page.run("window.kept = 42");
+	page.view->detach();
+	check(harness::hasParent(*page.view, nullptr), "detached");
+	same(page.run("window.kept"), "42", "the page lives on without a parent");
+	check(page.view->attach(two) && harness::hasParent(*page.view, two), "attached to another window");
+	same(page.run("window.kept"), "42", "with its state");
+	check(page.view->attach(one) && harness::hasParent(*page.view, one), "moved without detaching");
+	same(page.run("window.kept"), "42", "with its state again");
+	check(!page.view->attach(nullptr), "no parent, no attaching");
+	page.view.reset();
+
+	int alive = 0;
+	for (int i = 0; i < 12; ++i) {
+		Page again("com.example.again" + std::to_string(i % 3));
+		if (i % 2) again.open(); // the others go while they load
+		else again.view = PageView::create(again.options);
+		again.view->attach(i % 3 ? one : two);
+		alive += i % 2 && again.run("7") == "7";
+		if (i % 4 == 0) harness::pump(20);
+	}
+	check(alive == 6, "opened and closed 12 times", std::to_string(alive));
+
+	Page closing;
+	closing.onMessage = [&](const std::string &) { closing.view.reset(); };
+	closing.view = PageView::create(closing.options);
+	closing.view->attach(one);
+	check(waitFor([&] { return !closing.view; }), "closed from inside its own message");
+
+	Page fetching;
+	fetching.options.fetch = [&](const std::string &) -> std::optional<PageResource> {
+		fetching.view.reset();
+		return PageResource{{'x'}, "text/html"};
+	};
+	fetching.view = PageView::create(fetching.options);
+	check(waitFor([&] { return !fetching.view; }), "closed from inside a request");
+	harness::pump(200);
+	harness::closeParent(two);
+	harness::closeParent(one);
+}
+
+void testIsolation() {
+	Page plain;
+	plain.open();
+	same(plain.run("window.crossOriginIsolated + ' ' + typeof SharedArrayBuffer"), "false undefined",
+	    "not isolated unless asked");
+	Page page;
+	page.options.crossOriginIsolated = true;
+	page.files["/worker.js"] = "onmessage = (e) => { Atomics.store(new Int32Array(e.data), 0, 5); postMessage(0) }";
+	page.open();
+	same(page.run("fetch('/worker.js').then((r) => ['opener-policy', 'embedder-policy', 'resource-policy'].map((n) => "
+	              "r.headers.get('cross-origin-' + n)).join())"),
+	    "same-origin,require-corp,same-origin", "the headers for it");
+	if (!harness::isolates())
+		return skip("cross-origin isolation: this system ignores the headers of pages that aren't from the web");
+	same(page.run("window.crossOriginIsolated"), "true", "cross-origin isolated");
+	same(page.run("new Promise((done) => { const b = new SharedArrayBuffer(8), w = new Worker('/worker.js');"
+	              " w.onmessage = () => done(new Int32Array(b)[0]); w.onerror = (e) => done('error ' + e.message);"
+	              " w.postMessage(b) })"),
+	    "5", "SharedArrayBuffer shared with a worker");
+}
+
+void testDialogs(bool canReplaceFileDialog) {
+	void *parent = harness::openParent(640, 480);
+	Page page;
+	std::vector<std::string> links, asked;
+	std::vector<fs::path> chosen;
+	fs::path target;
+	bool multiple = false, later = false;
+	std::function<void(PageDialogs::Files)> openLater;
+	auto &dialogs = page.options.dialogs;
+	dialogs.openLink = [&](const std::string &url) { links.push_back(url); };
+	dialogs.openFiles = [&](bool many, bool, std::function<void(PageDialogs::Files)> done) {
+		multiple = many;
+		if (later) openLater = done;
+		else done(chosen);
+	};
+	dialogs.saveFile = [&](const std::string &name, std::function<void(fs::path)> done) {
+		asked.push_back("save " + name);
+		done(target);
+	};
+	std::optional<std::string> reply;
+	dialogs.message = [&](PageDialogs::Kind kind, const std::string &text, const std::string &initial,
+	                      std::function<void(std::optional<std::string>)> done) {
+		asked.push_back(std::to_string(int(kind)) + text + "|" + initial);
+		done(reply);
+	};
+	page.files["/other.html"] = kPage;
+	page.files["/files.html"] = "x";
+	page.open();
+	page.view->attach(parent);
+	page.view->setVisible(true);
+
+	reply = "typed \xc3\xa9";
+	same(page.run("(alert('one'), confirm('two') + prompt('three', 'first'))"), "truetyped \xc3\xa9",
+	    "alert, confirm, prompt answered");
+	check(asked == std::vector<std::string>{"0one|", "1two|", "2three|first"}, "with their texts");
+	reply = {};
+	same(page.run("confirm('') + '/' + prompt('')"), "false/null", "cancelled");
+
+	const std::string pick = "(() => { const i = document.createElement('input'); i.type = 'file'; i.multiple = MANY;"
+	                         " i.onchange = async () => say('=' + (await Promise.all([...i.files].map(async (f) =>"
+	                         " f.name + ':' + await f.text()))).join()); i.oncancel = () => say('=cancelled');"
+	                         " document.body.append(i); i.click() })()";
+	if (canReplaceFileDialog) {
+		std::ofstream(temporary / "in one.txt", std::ios::binary) << "first";
+		std::ofstream(temporary / "two.txt", std::ios::binary) << "second";
+		chosen = {temporary / "in one.txt", temporary / "two.txt"};
+		same(page.click(replaced(pick, "MANY", "true")), "in one.txt:first,two.txt:second", "file input");
+		check(multiple, "asked for several");
+		chosen = {temporary / "two.txt"};
+		same(page.click(replaced(pick, "MANY", "false")), "two.txt:second", "file input for one");
+		check(!multiple, "asked for one");
+		chosen.clear();
+		same(page.click(replaced(pick, "MANY", "false")), "cancelled", "file input cancelled");
+	} else skip("file input: the system's dialog can't be replaced here");
+
+	auto content = [](const fs::path &file) {
+		std::ifstream stream(file, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(stream), {});
+	};
+	target = temporary / "saved here.bin";
+	std::ofstream(target, std::ios::binary) << "something longer that was there before";
+	const std::string save = "(() => { const a = document.createElement('a');"
+	                         " a.href = URL.createObjectURL(new Blob([new Uint8Array([0, 1, 255, 10, 13])]));"
+	                         " a.download = 'my file.bin'; document.body.append(a); a.click() })()";
+	asked.clear();
+	harness::click(*page.view, save);
+	check(waitFor([&] { return content(target) == std::string("\0\1\xff\n\r", 5); }),
+	    "a blob is saved where the user says, over an old file");
+	check(asked == std::vector<std::string>{"save my file.bin"}, "with the page's file name",
+	    asked.empty() ? "" : asked[0]);
+	target = temporary / "served.txt";
+	harness::click(*page.view, "(() => { const a = document.createElement('a'); a.href = '/files.html';"
+	                           " a.download = 'x.html'; document.body.append(a); a.click() })()");
+	check(waitFor([&] { return content(target) == "x"; }), "a served file is saved");
+	target.clear();
+	asked.clear();
+	harness::click(*page.view, save);
+	waitFor([&] { return !asked.empty(); });
+	same(page.run("'alive'"), "alive", "saving cancelled");
+
+	auto link = [&](const std::string &js) {
+		links.clear();
+		harness::click(*page.view, js);
+		waitFor([&] { return !links.empty(); }, 1500);
+		harness::pump(50);
+		const std::string got = links.empty() ? "" : links[0];
+		const auto here = page.run("location.pathname");
+		return got + (links.size() > 1 ? " twice" : "") + (here == "/index.html" ? "" : " and left to " + here);
+	};
+	auto anchor = [&](const std::string &href, const std::string &to) {
+		return "(() => { const a = document.createElement('a'); a.href = '" + href + "'; a.target = '" + to +
+		       "'; document.body.append(a); a.click() })()";
+	};
+	same(link(anchor("https://example.com/a?b=c#d", "")), "https://example.com/a?b=c#d", "link opens in the browser");
+	same(link(anchor("https://example.com/new", "_blank")), "https://example.com/new", "link for a new window too");
+	same(link("(() => { window.open('https://example.com/open') })()"), "https://example.com/open", "window.open too");
+	same(link(anchor("mailto:a@example.com", "")), "mailto:a@example.com", "mailto");
+	same(link(anchor("file:///etc/passwd", "")), "", "no file: links");
+	links.clear();
+	harness::pump(6000); // a click counts for some seconds
+	page.run("(window.open('https://example.com/popup'), 0)");
+	harness::pump(500);
+	check(links.empty(), "no window.open without a click");
+	page.run("(location.href = 'https://example.com/away', 0)");
+	harness::pump(500);
+	same(page.run("location.pathname"), "/index.html", "the page can't take the window elsewhere");
+	page.messages.clear();
+	page.run("(setTimeout(() => { location.href = '/other.html' }), 0)");
+	check(waitFor([&] { return page.has("hello"); }), "but to its own pages");
+	same(page.run("location.pathname"), "/other.html", "which work");
+
+	if (canReplaceFileDialog) { // closed while a dialog is open
+		later = true;
+		harness::click(*page.view, replaced(pick, "MANY", "false"));
+		check(waitFor([&] { return bool(openLater); }), "a file dialog is open");
+		page.view.reset();
+		harness::pump(50);
+		if (openLater) openLater({temporary / "two.txt"});
+		check(true, "closed with an open dialog, answered later");
+	}
+	page.view.reset();
+	harness::closeParent(parent);
+}
+
+void testLook() {
+	void *parent = harness::openParent(300, 200);
+	Page page;
+	page.files["/index.html"] =
+	    std::string(kPage) +
+	    "<div id=box style='width:100px;height:60px;overflow:auto'><div style='height:900px'></div></div>"
+	    "<input id=field><button id=button>b</button><div style='height:3000px'></div>";
+	page.open();
+	page.view->attach(parent);
+	page.view->setSize(300, 200);
+	page.view->setVisible(true);
+	same(page.run("box.clientWidth + ' ' + (innerWidth - document.documentElement.clientWidth)"), "100 0",
+	    "no room taken by scroll bars");
+	same(page.run("(box.scrollTop = 50, box.scrollTop)"), "50", "parts of the page still scroll");
+	same(page.run("getComputedStyle(document.documentElement).overflowY"), "hidden", "the page as a whole doesn't");
+	same(page.run("(() => { let seen = 0; box.addEventListener('contextmenu', () => ++seen);"
+	              " const e = new MouseEvent('contextmenu', {bubbles: true, cancelable: true}); box.dispatchEvent(e);"
+	              " return seen + ' ' + e.defaultPrevented })()"),
+	    "1 true", "context menu: the page hears of it, the browser's doesn't come");
+
+	if (const int clear = harness::transparent(*page.view); clear < 0) skip("transparent background");
+	else check(clear == 1, "transparent background");
+	if (const int lock = harness::grantsPointerLock(*page.view); lock < 0) skip("pointer lock: needs a real click");
+	else check(lock == 1, "pointer lock is granted when the system asks");
+
+	page.run("(window.keys = [], window.use = false,"
+	         " addEventListener('keydown', (e) => { keys.push(e.key); if (use) e.preventDefault() }),"
+	         " addEventListener('keyup', (e) => use && e.preventDefault()), 0)");
+	const int space = harness::unusedKeys(*page.view, parent, ' ');
+	if (space < 0) skip("keys");
+	else {
+		check(space == 2, "the host gets the space bar if the page doesn't use it", std::to_string(space));
+		same(page.run("keys.join()"), " ", "after the page has seen it");
+		page.run("window.use = true");
+		check(harness::unusedKeys(*page.view, parent, ' ') == 0, "not if the page uses it");
+		page.run("(window.use = false, field.focus(), 0)");
+		const int typed = harness::unusedKeys(*page.view, parent, 'a'); // a key's release is nobody's
+		check(typed <= 1, "not what is typed into a text field", std::to_string(typed));
+		same(page.run("field.value"), "a", "which gets it");
+		page.run("(field.blur(), 0)");
+		check(harness::unusedKeys(*page.view, parent, ' ') == 2, "again after leaving the field");
+	}
+	page.view.reset();
+	harness::closeParent(parent);
+}
+
+} // namespace
+
+// page-view-test [library with copy-test, "" for none] [only this part]
+int main(int argc, char **argv) {
+	const auto now = std::chrono::system_clock::now().time_since_epoch().count();
+	temporary = fs::temp_directory_path() / ("wclap-webview-test-" + std::to_string(now));
+	fs::create_directories(temporary);
+	testCore();
+	if (!harness::start()) {
+		std::printf("FAIL no display\n");
+		return 1;
+	}
+#ifdef _WIN32
+	const bool fileDialog = false;
+#else
+	const bool fileDialog = true;
+#endif
+	const std::string library = argc > 1 ? argv[1] : "", only = argc > 2 ? argv[2] : "";
+	auto part = [&](const char *name, const std::function<void()> &test) {
+		if (!only.empty() && only != name) return;
+		std::printf("-- %s\n", name);
+		std::fflush(stdout);
+		test();
+	};
+	part("files", testFiles);
+	part("messages", testMessages);
+	part("privileges", testPrivileges);
+	part("origins", testOrigins);
+	part("windows", testWindows);
+	part("isolation", testIsolation);
+	part("dialogs", [&] { testDialogs(fileDialog); });
+	part("look", testLook);
+	part("copies", [&] {
+		if (library.empty()) return skip("two copies of the code: only macOS shares class names");
+		void *parent = harness::openParent(300, 200);
+		check(harness::copies(library, parent) == 1, "two copies of the code in one process, no class in common");
+		harness::closeParent(parent);
+	});
+	std::error_code ignored;
+	fs::remove_all(temporary, ignored);
+	std::printf("%d passed, %d failed, %d skipped\n", passed, failed, skipped);
+	return failed ? 1 : 0;
+}

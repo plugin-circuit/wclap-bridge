@@ -1,0 +1,122 @@
+// Run it with xvfb-run: a display of its own that nobody sees
+#include "harness.h"
+
+#include <gdk/gdkx.h>
+#include <gtk/gtk.h>
+#include <gtk/gtkx.h>
+#include <webkit2/webkit2.h>
+
+#include <chrono>
+#include <thread>
+
+namespace harness {
+
+static Display *host; // like a host's: a connection of its own, without GTK
+static WebKitWebView *web(PageView &view) { return static_cast<WebKitWebView *>(view.engine()); }
+static ::Window windowOf(PageView &view) {
+	auto *plug = gtk_widget_get_parent(GTK_WIDGET(web(view)));
+	return plug ? GDK_WINDOW_XID(gtk_widget_get_window(plug)) : 0;
+}
+
+bool start() {
+	host = XOpenDisplay(nullptr);
+	return host != nullptr;
+}
+void *openParent(int width, int height) {
+	const auto window =
+	    XCreateSimpleWindow(host, DefaultRootWindow(host), 0, 0, unsigned(width), unsigned(height), 0, 0, 0x2040ff);
+	XSelectInput(host, window, KeyPressMask | KeyReleaseMask);
+	XMapWindow(host, window);
+	XSync(host, False);
+	return reinterpret_cast<void *>(uintptr_t(window));
+}
+void closeParent(void *parent) {
+	XDestroyWindow(host, reinterpret_cast<uintptr_t>(parent));
+	XSync(host, False);
+}
+void pump(int milliseconds) {
+	const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+	do {
+		PageView::pump();
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	} while (std::chrono::steady_clock::now() < end);
+}
+void click(PageView &view, const std::string &js) { // WebKit takes an app's script for a click
+	webkit_web_view_evaluate_javascript(web(view), js.c_str(), -1, nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+bool hasParent(PageView &view, void *parent) {
+	const auto window = windowOf(view);
+	if (!window || !parent) return !window && !parent;
+	XSync(GDK_DISPLAY_XDISPLAY(gdk_display_get_default()), False);
+	::Window root, above, *children = nullptr;
+	unsigned count;
+	XQueryTree(host, window, &root, &above, &children, &count);
+	if (children) XFree(children);
+	return above == reinterpret_cast<uintptr_t>(parent);
+}
+static XWindowAttributes attributes(PageView &view) {
+	XWindowAttributes a{};
+	XSync(GDK_DISPLAY_XDISPLAY(gdk_display_get_default()), False);
+	XGetWindowAttributes(host, windowOf(view), &a);
+	return a;
+}
+Size sizeOf(PageView &view) { return {attributes(view).width, attributes(view).height}; }
+bool isVisible(PageView &view) { return attributes(view).map_state == IsViewable; }
+bool isolates() { return false; }
+
+int unusedKeys(PageView &view, void *, char key) {
+	auto *gdk = gdk_display_get_default();
+	auto *plug = gtk_widget_get_parent(GTK_WIDGET(web(view)));
+	gtk_widget_grab_focus(GTK_WIDGET(web(view)));
+	XEvent received;
+	while (XCheckMaskEvent(host, KeyPressMask | KeyReleaseMask, &received)) {}
+	int count = 0;
+	for (const auto type : {GDK_KEY_PRESS, GDK_KEY_RELEASE}) {
+		auto *event = gdk_event_new(type);
+		event->key.window = GDK_WINDOW(g_object_ref(gtk_widget_get_window(plug)));
+		event->key.send_event = FALSE;
+		event->key.time = GDK_CURRENT_TIME;
+		event->key.keyval = guint(key);
+		event->key.string = g_strdup_printf("%c", key);
+		event->key.length = 1;
+		GdkKeymapKey *keys = nullptr;
+		int found = 0;
+		if (gdk_keymap_get_entries_for_keyval(gdk_keymap_get_for_display(gdk), guint(key), &keys, &found) && found)
+			event->key.hardware_keycode = guint16(keys[0].keycode);
+		g_free(keys);
+		gdk_event_set_device(event, gdk_seat_get_keyboard(gdk_display_get_default_seat(gdk)));
+		gtk_main_do_event(event);
+		gdk_event_free(event);
+		pump(300);
+		XSync(host, False);
+		while (XCheckMaskEvent(host, KeyPressMask | KeyReleaseMask, &received)) ++count;
+	}
+	return count;
+}
+
+int transparent(PageView &view) {
+	struct Result {
+		int value = 0;
+		bool done = false;
+	} result;
+	webkit_web_view_get_snapshot(
+	    web(view), WEBKIT_SNAPSHOT_REGION_VISIBLE, WEBKIT_SNAPSHOT_OPTIONS_TRANSPARENT_BACKGROUND, nullptr,
+	    +[](GObject *object, GAsyncResult *finished, gpointer data) {
+		    auto &r = *static_cast<Result *>(data);
+		    r.done = true;
+		    auto *surface = webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(object), finished, nullptr);
+		    if (!surface) return;
+		    cairo_surface_flush(surface);
+		    const int x = cairo_image_surface_get_width(surface) - 3, y = cairo_image_surface_get_height(surface) - 3;
+		    r.value =
+		        cairo_image_surface_get_data(surface)[y * cairo_image_surface_get_stride(surface) + x * 4 + 3] == 0;
+		    cairo_surface_destroy(surface);
+	    },
+	    &result);
+	for (int i = 0; i < 500 && !result.done; ++i) pump(10);
+	return result.value;
+}
+int grantsPointerLock(PageView &) { return -1; }
+int copies(const std::string &, void *) { return -1; }
+
+} // namespace harness
