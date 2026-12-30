@@ -33,18 +33,17 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake libwebkit2gtk-4.1-dev
+          sudo apt-get install -y build-essential cmake libwebkit2gtk-4.1-dev xvfb
 
       - name: Configure (Unix)
         if: runner.os != 'Windows'
         run: |
           # Linux workarounds:
-          # - webview-gui missing <cstring> include
           # - wclap-instance-wasmtime.h missing <mutex> include
           # - wclap-cpp -Wchanges-meaning error (struct member named same as type)
           if [ "$RUNNER_OS" = "Linux" ]; then
             cmake -B build -DCMAKE_BUILD_TYPE=Release -DWCLAP_BRIDGE_BUILD_TESTS=ON \
-              -DCMAKE_CXX_FLAGS="-include cstring -include mutex -Wno-error=changes-meaning"
+              -DCMAKE_CXX_FLAGS="-include mutex -Wno-error=changes-meaning"
           else
             cmake -B build -DCMAKE_BUILD_TYPE=Release -DWCLAP_BRIDGE_BUILD_TESTS=ON
           fi
@@ -70,14 +69,22 @@ jobs:
           cd build
           ctest --output-on-failure -C Release
 
+      - name: Test the web view on its own
+        shell: bash
+        run: |
+          cmake -S tests/webview -B build-webview -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-webview --config Release --parallel
+          if [ "$RUNNER_OS" = "Linux" ]; then run="xvfb-run -a"; fi
+          $run ctest --test-dir build-webview -C Release --output-on-failure
+
       - name: Build bridge plugin (Unix)
         if: runner.os != 'Windows'
         run: |
           cd plugin
-          # Linux workarounds for webview-gui and wclap-cpp
+          # Linux workarounds for wclap-cpp
           if [ "$RUNNER_OS" = "Linux" ]; then
             cmake -B build -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_CXX_FLAGS="-include cstring -include mutex -Wno-error=changes-meaning"
+              -DCMAKE_CXX_FLAGS="-include mutex -Wno-error=changes-meaning"
           else
             cmake -B build -DCMAKE_BUILD_TYPE=Release
           fi

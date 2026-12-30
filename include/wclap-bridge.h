@@ -24,6 +24,10 @@ void wclap_set_audio_wait_ratio(float ratio);
 void wclap_set_conceal_dropouts(bool conceal);
 // Blocks skipped that way since start (all WCLAPs).
 uint64_t wclap_audio_skipped_blocks();
+// Whether plugins' pages are served cross-origin isolated, so that they can use SharedArrayBuffer (not on macOS, where
+// WebKit isolates only pages from the web). They then can't load anything from other sites that doesn't agree to it.
+// Main thread, for GUIs opened after it. Default off.
+void wclap_set_pages_isolated(bool isolated);
 void wclap_global_deinit();
 
 // Paths are UTF-8 on every platform.

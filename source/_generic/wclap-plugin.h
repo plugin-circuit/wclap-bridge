@@ -10,8 +10,8 @@
 #include <string_view>
 #include <fstream>
 
-#include "webview-gui/clap-webview-gui.h"
-#include "webview-gui/helpers.h"
+#include "../webview/page-core.h"
+#include "../webview/page-gui.h"
 
 namespace WCLAP_BRIDGE_NAMESPACE {
 
@@ -20,7 +20,7 @@ using namespace WCLAP_API_NAMESPACE;
 struct Plugin {
 	WclapModuleBase &module;
 	Instance *mainThread;
-	webview_gui::ClapWebviewGui webviewGui;
+	wclap_bridge::PageGui pageGui;
 	
 	Pointer<const wclap_plugin> ptr;
 	MemoryArenaPtr arena; // this holds the `wclap_host` (and anything else we need) for the lifetime of the plugin, and is also used by audio-thread methods
@@ -53,7 +53,6 @@ struct Plugin {
 	const clap_host_timer_support *hostTimerSupport = nullptr;
 	const clap_host_track_info *hostTrackInfo = nullptr;
 	const clap_host_voice_info *hostVoiceInfo = nullptr;
-	const clap_host_webview *hostWebview = nullptr;
 		
 	Plugin(WclapModuleBase &module, const clap_host *host, Pointer<wclap_host> hostPtr, Pointer<const wclap_plugin> ptr, MemoryArenaPtr arena, const clap_plugin_descriptor *desc) : module(module), mainThread(module.mainThread.get()), ptr(ptr), arena(std::move(arena)), maybeAudioThread(module.instanceGroup->startInstance()), audioThread(maybeAudioThread ? maybeAudioThread.get() : mainThread), host(host) {
 		// Address using its index in the plugin list (where it's retained)
@@ -373,7 +372,7 @@ struct Plugin {
 		std::unique_lock<std::mutex> lock{webviewMessageMutex};
 		webviewMessageBuffer.resize(size); // main thread, it's fine
 		mainThread->getArray(buffer.cast<unsigned char>(), webviewMessageBuffer.data(), size);
-		return hostWebview->send(host, webviewMessageBuffer.data(), size);
+		return pageGui.send(webviewMessageBuffer.data(), uint32_t(size));
 	}
 private:
 
@@ -404,10 +403,7 @@ private:
 		// The WCLAP must be initialised before anything queries its extensions (clap-helpers aborts otherwise)
 		if (!mainThread->call(ptr[&wclap_plugin::init], ptr)) return false;
 
-		// Webview -> GUI helper
-		webviewGui.init(&clapPlugin, host);
-		// Don't query the actual host - the helper does that, and provides this proxy which routes messages appropriately
-		hostWebview = (const clap_host_webview *)webviewGui.extHostWebview;
+		pageGui.init(host);
 		return true;
 	}
 	void pluginDestroy() {
@@ -762,8 +758,13 @@ private:
 		auto scoped = module.arenaPool.scoped();
 		auto extIdPtr = scoped.writeString(pluginExtId);
 		auto wclapExt = mainThread->call(ptr[&wclap_plugin::get_extension], ptr, extIdPtr);
-		// clap.gui is ours to provide (webview-gui hosts the WCLAP's page): a WCLAP may offer only the webview extension
-		if (!wclapExt && std::strcmp(pluginExtId, CLAP_EXT_GUI) != 0) return nullptr;
+		// clap.gui is ours to provide (PageGui hosts the WCLAP's page): a WCLAP may offer only the webview extension
+#ifdef __linux__
+		const bool ours = !std::strcmp(pluginExtId, CLAP_EXT_GUI) || !std::strcmp(pluginExtId, CLAP_EXT_TIMER_SUPPORT);
+#else
+		const bool ours = !std::strcmp(pluginExtId, CLAP_EXT_GUI);
+#endif
+		if (!wclapExt && !ours) return nullptr;
 		
 		if (!std::strcmp(pluginExtId, CLAP_EXT_AMBISONIC)) {
 			ambisonicExt = wclapExt.cast<const wclap_plugin_ambisonic>();
@@ -1114,15 +1115,61 @@ private:
 	}
 	
 	Pointer<const wclap_plugin_gui> guiExt;
+	std::string pageStart() {
+		std::string uri(2048, 0);
+		auto length = webview_get_uri(uri.data(), uint32_t(uri.size()));
+		if (length > int32_t(uri.size())) { // cut off
+			uri.resize(size_t(length));
+			length = webview_get_uri(uri.data(), uint32_t(uri.size()));
+		}
+		if (length <= 0 || length > int32_t(uri.size())) return {};
+		return uri.c_str();
+	}
+	std::optional<wclap_bridge::PageResource> pageFile(const std::string &path) {
+		wclap_bridge::PageResource resource;
+		char mime[256] = "";
+		const clap_ostream stream{&resource.data, [](const clap_ostream *s, const void *buffer, uint64_t size) {
+			auto &data = *static_cast<std::vector<unsigned char> *>(s->ctx);
+			auto *bytes = static_cast<const unsigned char *>(buffer);
+			data.insert(data.end(), bytes, bytes + size);
+			return int64_t(size);
+		}};
+		if (!webview_get_resource(path.c_str(), mime, sizeof(mime), &stream)) return {};
+		mime[sizeof(mime) - 1] = 0;
+		resource.mimeType = mime;
+		return resource;
+	}
+	// Linux: a host without GTK's event loop runs it from a timer
+	clap_id pagePump = CLAP_INVALID_ID;
+	void startPagePump() {
+#ifdef __linux__
+		if (pagePump != CLAP_INVALID_ID || !hostTimerSupport || !pageGui.isOpen()) return;
+		if (!hostTimerSupport->register_timer(host, 16, &pagePump)) pagePump = CLAP_INVALID_ID;
+#endif
+	}
+	void stopPagePump() {
+		if (pagePump != CLAP_INVALID_ID) hostTimerSupport->unregister_timer(host, pagePump);
+		pagePump = CLAP_INVALID_ID;
+	}
 	bool gui_is_api_supported(const char *api, bool isFloating) {
-		return webviewGui.isApiSupported(api, isFloating);
+		return pageGui.isApiSupported(api, isFloating);
 	}
 	bool gui_get_preferred_api(const char **api, bool *isFloating) {
-		return webviewGui.getPreferredApi(api, isFloating);
+		return pageGui.getPreferredApi(api, isFloating);
 	}
 	bool wclapGuiCreated = false; // only call the WCLAP's gui methods between a successful create() and destroy()
 	bool gui_create(const char *api, bool isFloating) {
-		if (!webviewGui.create(api, isFloating)) return false;
+		wclap_bridge::PageOptions page;
+		page.pluginId = clapPlugin.desc->id;
+		const auto &prefix = wclap_bridge::pluginIdPrefix; // the host's, not the plugin's
+		if (page.pluginId.compare(0, prefix.size(), prefix) == 0) page.pluginId.erase(0, prefix.size());
+		page.start = pageStart();
+		if (page.start.empty()) return false;
+		page.fetch = [this](const std::string &path) { return pageFile(path); };
+		page.receive = [this](const unsigned char *data, size_t size) { webview_receive(data, uint32_t(size)); };
+		page.crossOriginIsolated = wclap_bridge::pagesIsolated;
+		if (!pageGui.create(api, isFloating, std::move(page))) return false;
+		startPagePump();
 		if (guiExt) {
 			// Create a webview GUI in the WCLAP, but continue whether it succeeds or not
 			auto scoped = module.arenaPool.scoped();
@@ -1136,10 +1183,11 @@ private:
 			mainThread->call(guiExt[&wclap_plugin_gui::destroy], ptr);
 		}
 		wclapGuiCreated = false;
-		webviewGui.destroy();
+		stopPagePump();
+		pageGui.destroy();
 	}
 	bool gui_set_scale(double scale) {
-		return webviewGui.setScale(scale);
+		return false; // a page has a scale of its own, from the system
 	}
 	bool gui_get_size(uint32_t *w, uint32_t *h) {
 		if (guiExt && wclapGuiCreated) {
@@ -1149,17 +1197,17 @@ private:
 			if (mainThread->call(guiExt[&wclap_plugin_gui::get_size], ptr, wPtr, hPtr)) {
 				*w = mainThread->get(wPtr);
 				*h = mainThread->get(hPtr);
-				webviewGui.setSize(*w, *h);
+				pageGui.setSize(*w, *h);
 				return true;
 			}
 		}
-		return webviewGui.getSize(w, h);
+		return pageGui.getSize(w, h);
 	}
 	bool gui_can_resize() {
 		if (guiExt && wclapGuiCreated) {
 			return mainThread->call(guiExt[&wclap_plugin_gui::can_resize], ptr);
 		}
-		return webviewGui.canResize();
+		return true;
 	}
 	bool gui_get_resize_hints(clap_gui_resize_hints *hints) {
 		if (guiExt && wclapGuiCreated) {
@@ -1171,7 +1219,7 @@ private:
 				return true;
 			}
 		}
-		return webviewGui.getResizeHints(hints);
+		return pageGui.getResizeHints(hints);
 	}
 	bool gui_adjust_size(uint32_t *w, uint32_t *h) {
 		if (guiExt && wclapGuiCreated) {
@@ -1184,19 +1232,19 @@ private:
 				return true;
 			}
 		}
-		return webviewGui.adjustSize(w, h);
+		return true; // any size
 	}
 	bool gui_set_size(uint32_t w, uint32_t h) {
 		if (guiExt && wclapGuiCreated) {
 			mainThread->call(guiExt[&wclap_plugin_gui::set_size], ptr, w, h);
 		}
-		return webviewGui.setSize(w, h);
+		return pageGui.setSize(w, h);
 	}
 	bool gui_set_parent(const clap_window *window) {
-		return webviewGui.setParent(window);
+		return pageGui.setParent(window);
 	}
 	bool gui_set_transient(const clap_window *window) {
-		return webviewGui.setTransient(window);
+		return false; // for floating windows
 	}
 	void gui_suggest_title(const char *title) {
 		if (guiExt && wclapGuiCreated) {
@@ -1204,19 +1252,18 @@ private:
 			auto titlePtr = scoped.writeString(title);
 			mainThread->call(guiExt[&wclap_plugin_gui::suggest_title], ptr, titlePtr);
 		}
-		webviewGui.suggestTitle(title);
 	}
 	bool gui_show() {
 		if (guiExt && wclapGuiCreated) {
 			mainThread->call(guiExt[&wclap_plugin_gui::show], ptr);
 		}
-		return webviewGui.show();
+		return pageGui.setVisible(true);
 	}
 	bool gui_hide() {
 		if (guiExt && wclapGuiCreated) {
 			mainThread->call(guiExt[&wclap_plugin_gui::hide], ptr);
 		}
-		return webviewGui.hide();
+		return pageGui.setVisible(false);
 	}
 
 	Pointer<const wclap_plugin_latency> latencyExt;
@@ -1495,6 +1542,8 @@ private:
 
 	Pointer<const wclap_plugin_timer_support> timerSupportExt;
 	void timerSupport_on_timer(clap_id timer_id) {
+		if (timer_id == pagePump) return wclap_bridge::PageView::pump();
+		if (!timerSupportExt) return;
 		return mainThread->call(timerSupportExt[&wclap_plugin_timer_support::on_timer], ptr, timer_id);
 	}
 
@@ -1523,12 +1572,13 @@ private:
 		auto scoped = module.arenaPool.scoped(); // use any arena (main thread)
 		auto uriPtr = scoped.array<char>(uriCapacity);
 		auto result = mainThread->call(webviewExt[&wclap_plugin_webview::get_uri], ptr, uriPtr, uriCapacity);
-		if (result <= 0 || result > uriCapacity) return result;
-		if (uri) mainThread->getArray(uriPtr, uri, uriCapacity);
-		if (uri[result] == 0) {
+		if (!uri || result <= 0 || result > int64_t(uriCapacity)) return result;
+		mainThread->getArray(uriPtr, uri, uriCapacity);
+		if (uri[result - 1] != 0) {
 			// Complain, but also try to fix it
 			std::cerr << "WCLAP clap_plugin_webview.get_uri() length didn't include NULL terminator. Extending by 1 char." << std::endl;
-			++result;
+			if (uint32_t(result) == uriCapacity) return result + 1; // no room for it
+			uri[result++] = 0;
 		}
 		if (std::string_view(uri, 5) == "file:") {
 			wasFileUri = true;
@@ -1542,43 +1592,24 @@ private:
 		wasFileUri = false;
 		return result;
 	}
-	bool webview_get_resource(const char *path, char *mime, uint32_t mimeCapacity, const clap_ostream *ostream) {
-		if (wasFileUri) return serveFile(path, mime, mimeCapacity, ostream);
-		if (webviewGetResourceFromPlugin(path, mime, mimeCapacity, ostream)) return true;
+	// `requestPath` may be percent-encoded, with ?query and #hash
+	bool webview_get_resource(const char *requestPath, char *mime, uint32_t mimeCapacity, const clap_ostream *ostream) {
+		const auto path = wclap_bridge::decodePagePath(requestPath);
+		if (!path || path->empty() || (*path)[0] != '/') return false; // it would leave its directory
+		if (wasFileUri) return serveFile(*path, mime, mimeCapacity, ostream);
+		if (webviewGetResourceFromPlugin(path->c_str(), mime, mimeCapacity, ostream)) return true;
 		// Relative URIs whose resources the WCLAP doesn't provide come from its bundle (e.g. the JUCE-kit ports,
 		// whose get_resource returns false: "hosts serve the bundle").
-		if (path[0] != '/') return false;
-		return serveFile((std::string("/plugin.wclap") + path).c_str(), mime, mimeCapacity, ostream);
+		return serveFile("/plugin.wclap" + *path, mime, mimeCapacity, ostream);
 	}
-	// A request path (percent-encoded, maybe with ?query/#hash) to a safe virtual path: decoded, without the query or
-	// hash, and refused if it could leave its directory (`..` components, backslashes, NUL bytes).
-	static bool decodeRequestPath(const char *requestPath, std::string &decoded) {
-		auto hex = [](char h) -> int {
-			if (h >= '0' && h <= '9') return h - '0';
-			if (h >= 'a' && h <= 'f') return h - 'a' + 10;
-			if (h >= 'A' && h <= 'F') return h - 'A' + 10;
-			return -1;
-		};
-		decoded.clear();
-		for (const char *c = requestPath; *c && *c != '?' && *c != '#'; ++c) {
-			if (c[0] == '%' && c[1] && c[2] && hex(c[1]) >= 0 && hex(c[2]) >= 0) {
-				decoded += char(hex(c[1]) * 16 + hex(c[2]));
-				c += 2;
-			} else {
-				decoded += *c;
-			}
-		}
-		if (decoded.find('\\') != std::string::npos || decoded.find('\0') != std::string::npos) return false;
-		return ("/" + decoded + "/").find("/../") == std::string::npos;
-	}
-	bool serveFile(const char *virtualPath, char *mime, uint32_t mimeCapacity, const clap_ostream *ostream) {
-		std::string decoded;
-		if (!decodeRequestPath(virtualPath, decoded)) return false;
-		auto mapped = module.instanceGroup->mapPath(decoded);
+	bool serveFile(const std::string &path, char *mime, uint32_t mimeCapacity, const clap_ostream *ostream) {
+		auto mapped = module.instanceGroup->mapPath(path);
 		if (!mapped) return false;
 
-		auto mimeGuess = webview_gui::helpers::guessMediaType(decoded.c_str());
-		std::strncpy(mime, mimeGuess.c_str(), mimeCapacity);
+		if (mimeCapacity) {
+			std::strncpy(mime, wclap_bridge::pageMimeType(path).c_str(), mimeCapacity - 1);
+			mime[mimeCapacity - 1] = 0;
+		}
 
 		std::ifstream stream{*mapped, std::ios::binary|std::ios::ate};
 		if (!stream) {

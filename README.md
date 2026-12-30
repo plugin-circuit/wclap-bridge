@@ -79,7 +79,7 @@ If a WCLAP doesn't implement threads (i.e. it has no imported shared memory) the
 
 ### Extensions and extended values
 
-The bridge supports all the (non-draft) extensions aside from context-menu and posix-fd-support.  It also provides the hosts's side of the webview draft extension, and translates this into a `clap.gui` for the actual host.
+The bridge supports all the (non-draft) extensions aside from context-menu and posix-fd-support.  It also provides the hosts's side of the webview draft extension, and translates this into a `clap.gui` for the actual host, showing the page in a WKWebView, WebView2 or WebKitGTK view (`source/webview/`).
 
 Extensions outside of this won't be exposed to the host.  WCLAPs only have access to sandboxed WebAssembly memory, so the bridge needs to know how to translate pointers to/from this memory space.
 

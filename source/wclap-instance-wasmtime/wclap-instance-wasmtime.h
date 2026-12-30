@@ -380,7 +380,12 @@ struct InstanceGroup {
 			auto start = virtualPath.find_first_not_of('/', length);
 			auto inside = fs::u8path(start == std::string::npos ? std::string{} : virtualPath.substr(start)).lexically_normal();
 			if (inside.has_root_path() || (!inside.empty() && *inside.begin() == "..")) return {};
-			return fs::u8path(*dir) / inside.make_preferred();
+			const auto root = fs::u8path(*dir), path = root / inside.make_preferred();
+			// nor through a link in the bundle, as WASI wouldn't
+			std::error_code error;
+			const auto real = fs::weakly_canonical(path, error).lexically_relative(fs::canonical(root, error));
+			if (error || real.empty() || *real.begin() == "..") return {};
+			return path;
 		};
 		if (auto path = mapped(wclapDir, "/plugin.wclap/")) return path;
 		if (auto path = mapped(presetDir, "/presets/")) return path;

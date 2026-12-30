@@ -50,6 +50,9 @@ void wclap_set_conceal_dropouts(bool conceal) {
 uint64_t wclap_audio_skipped_blocks() {
 	return wclap_bridge::audioSkippedBlocks.load(std::memory_order_relaxed);
 }
+void wclap_set_pages_isolated(bool isolated) {
+	wclap_bridge::pagesIsolated = isolated;
+}
 void wclap_global_deinit() {
 	std::lock_guard<std::mutex> lock{globalInitMutex};
 	if (!globalInitOK) return;

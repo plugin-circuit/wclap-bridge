@@ -24,13 +24,8 @@ target_include_directories(wclap-bridge PUBLIC ${CMAKE_CURRENT_LIST_DIR}/include
 target_include_directories(wclap-bridge PUBLIC ${CMAKE_CURRENT_LIST_DIR}/modules/clap/include)
 
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/modules/wclap-cpp)
-add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/modules/webview-gui)
-add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/modules/choc)
-if(NOT ${CMAKE_SYSTEM_NAME} STREQUAL "Darwin")
-	# Add CHOC to include path
-	target_include_directories(webview-gui PUBLIC ${CMAKE_CURRENT_LIST_DIR}/modules/choc)
-endif()
-target_link_libraries(wclap-bridge PRIVATE wclap-cpp webview-gui)
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/webview wclap-webview)
+target_link_libraries(wclap-bridge PRIVATE wclap-cpp wclap-webview)
 
 if(NOT TARGET wasmtime) # a parent project may provide its own Wasmtime build (e.g. for iOS)
 	include(wasmtime-fetched.cmake)

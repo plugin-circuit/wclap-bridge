@@ -12,5 +12,5 @@ if [ "${3:-}" = rtsan ]; then
 	extra="-isysroot $(xcrun --show-sdk-path) -fsanitize=realtime"
 fi
 $cxx -std=c++20 -O2 -g $extra -I"$bridge/include" -I"$bridge/modules/clap/include" "$here/multi_instance_test.cpp" \
-	"$build/wclap-bridge-build/libwclap-bridge.a" "$build/wclap-bridge-build/modules/webview-gui/libwebview-gui.a" \
+	"$build/wclap-bridge-build/libwclap-bridge.a" "$build/wclap-bridge-build/wclap-webview/libwclap-webview.a" \
 	"$build/wclap-bridge-build/libwasmtime-combined.a" -framework WebKit -framework Foundation -framework AppKit -lobjc -o "$out"
