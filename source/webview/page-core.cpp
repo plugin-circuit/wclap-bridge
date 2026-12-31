@@ -289,8 +289,9 @@ std::string pageFileName(std::string_view name) {
 
 PageCore::PageCore(PageOptions o, const std::string &scheme, const std::string &hostSuffix)
     : options(std::move(o)), origin(scheme + "://" + pageHostName(options.pluginId) + hostSuffix) {
-	const std::string start = encodeUrl(options.start);
-	if (!schemeOf(start).empty()) {
+	std::string start = encodeUrl(options.start);
+	if (const auto scheme = schemeOf(start).size()) {
+		std::transform(start.begin(), start.begin() + ptrdiff_t(scheme), start.begin(), lower); // as web views have it
 		startUrl = start;
 		startOrigin = originOf(start);
 	} else {

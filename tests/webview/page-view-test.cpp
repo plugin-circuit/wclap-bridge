@@ -246,6 +246,10 @@ void testVisit() {
 	    "of data: pages only the start page");
 	check(served.isOwnExactPage("https://id.a.localhost/other.html") && !served.isOwnExactPage("data:text/html,x"),
 	    "of files all");
+	options.start = "DATA:text/html,X";
+	const PageCore capitals(options, "https", ".localhost");
+	check(capitals.isOwnExactPage("data:text/html,X") && !capitals.isOwnExactPage("data:text/html,x"),
+	    "a scheme in capitals");
 	PageVisit visit;
 	check(!data.isOwnMessage(blank, visit), "about:blank before our page is there");
 	visit.open();
