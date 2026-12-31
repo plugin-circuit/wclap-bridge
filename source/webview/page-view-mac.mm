@@ -30,9 +30,31 @@ NSString *const kHandler = @"wclap";
 
 NSString *string(std::string_view text) {
 	NSString *s = [[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
+	if (!s) s = [[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSISOLatin1StringEncoding];
 	return s ? s : @"";
 }
-std::string string(NSString *text) { return text ? std::string{text.UTF8String} : std::string{}; }
+// A page's text can have half a character (a lone surrogate). For that UTF8String is null, and dataUsingEncoding gives
+// nil also if it may lose some, so it is replaced here.
+std::string string(NSString *text) {
+	if (!text) return {};
+	if (NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding])
+		return {static_cast<const char *>(data.bytes), data.length};
+	std::u16string units(text.length, 0);
+	[text getCharacters:reinterpret_cast<unichar *>(units.data()) range:NSMakeRange(0, units.size())];
+	const auto is = [&](size_t i, char16_t kind) { return i < units.size() && (units[i] & 0xfc00) == kind; };
+	for (size_t i = 0; i < units.size(); ++i) {
+		if (is(i, 0xd800) && is(i + 1, 0xdc00)) ++i;
+		else if (is(i, 0xd800) || is(i, 0xdc00)) units[i] = 0xfffd;
+	}
+	NSString *whole = [NSString stringWithCharacters:reinterpret_cast<const unichar *>(units.data())
+	                                          length:units.size()];
+	NSData *data = [whole dataUsingEncoding:NSUTF8StringEncoding];
+	return data ? std::string{static_cast<const char *>(data.bytes), data.length} : std::string{};
+}
+// As the file system has it, which needn't be valid UTF-8
+NSURL *fileUrl(const std::filesystem::path &file) {
+	return [NSURL fileURLWithFileSystemRepresentation:file.c_str() isDirectory:NO relativeToURL:nil];
+}
 
 class API_AVAILABLE(macos(11.0)) MacPageView;
 
@@ -112,7 +134,7 @@ public:
 		const SEL background = NSSelectorFromString(@"_setDrawsBackground:");
 		if ([view respondsToSelector:background])
 			reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(view, background, NO);
-		requests.savingCancelled = [this] { downloads.clear(); };
+		requests.savingCancelled = [this](int click) { downloads.drop(click); };
 		load();
 	}
 
@@ -234,22 +256,22 @@ private:
 
 	API_AVAILABLE(macos(11.3)) WKNavigationActionPolicy download(NSURL *url) {
 		const auto text = string(url.absoluteString);
-		const bool mayAsk = requests.savesLeft() > downloads.count();
-		if (mayAsk && !core->isServed(text) && !PageDownloads::isOurs(text)) return WKNavigationActionPolicyDownload;
-		const auto fileName = core->takeDownloadName(text);
-		if (!mayAsk) {
-			refuse(fileName);
+		const bool isServed = core->isServed(text);
+		if (!isServed && !PageDownloads::isOurs(text) && requests.savesLeft(downloads.count()))
+			return WKNavigationActionPolicyDownload;
+		const PageFile wanted{core->takeDownloadName(text), requests.claim(downloads.count())};
+		if (!wanted.click) {
+			refuse(wanted.name);
 			return WKNavigationActionPolicyCancel;
 		}
-		if (!core->isServed(text)) {
-			downloads.clicked(text, fileName);
+		if (!isServed) {
+			downloads.clicked(text, wanted);
 			checkLater();
 			return WKNavigationActionPolicyDownload;
 		}
-		auto *name = string(fileName);
 		// WebKit's downloads know nothing of our scheme
 		const auto page = core;
-		saveFile(name, ^(NSURL *target) {
+		saveFile(wanted, ^(NSURL *target) {
 			if (!target) return;
 			const auto response = page->respond(text, "");
 			if (page->closed) return;
@@ -269,8 +291,7 @@ private:
 	// folders for that, on the same volume, also for a host in a sandbox, which may write to no other file.
 	static NSURL *behind(NSURL *target, NSError **error) {
 		std::string why;
-		if (const auto file = pageSaveTarget(target.fileSystemRepresentation, why))
-			return [NSURL fileURLWithPath:string(file->native())];
+		if (const auto file = pageSaveTarget(target.fileSystemRepresentation, why)) return fileUrl(*file);
 		*error = [NSError errorWithDomain:NSCocoaErrorDomain
 		                             code:NSFileWriteInvalidFileNameError
 		                         userInfo:@{NSLocalizedDescriptionKey : string(why)}];
@@ -321,7 +342,10 @@ private:
 	}
 	void tellUser(NSString *text) {
 		if (view.window || dialogs.message) message(PageDialogs::Kind::alert, text, nil, [](Answer) {});
-		else notice(*core, text);
+		else {
+			const auto page = core; // the host may close us in there
+			notice(*page, text);
+		}
 	}
 	// Without a window of ours: the system shows it, and nobody waits for it
 	static void notice(const PageCore &page, NSString *text) {
@@ -350,13 +374,14 @@ private:
 	}
 	void refuse(const std::string &name) {
 		requests.refuse(name);
-		if (requests.hasRefused()) checkLater();
+		if (requests.waitsRefused()) checkLater();
 	}
 	void check() {
 		std::vector<std::string> missing, lost;
 		downloads.check(missing, lost);
+		for (const auto &name : lost) requests.refuse(name);
 		checking = false;
-		if (downloads.count()) checkLater();
+		if (downloads.count() || requests.waitsRefused()) checkLater();
 		id mine = delegate;
 		if (@available(macOS 11.3, *))
 			for (const auto &url : missing)
@@ -365,7 +390,6 @@ private:
 					              objc_setAssociatedObject(download, &kAgain, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 					              follow(download, mine);
 				              }];
-		for (const auto &name : lost) requests.refuse(name);
 		if (requests.hasRefused())
 			requests.tellRefused([this](const std::string &name, int more) {
 				tellUser(string(core->notAskedToSave(name, more)));
@@ -375,10 +399,10 @@ private:
 		const auto url = string(download.originalRequest.URL.absoluteString);
 		const bool again = objc_getAssociatedObject(download, &kAgain) != nil;
 		const auto known = downloads.has(url) || again ? "" : core->takeDownloadName(url, string(suggested));
-		const auto name = downloads.take(url, again, known);
-		if (!name) return handler(nil);
+		const auto wanted = downloads.take(url, again, {known});
+		if (!wanted) return handler(nil);
 		const auto page = core;
-		saveFile(string(*name), ^(NSURL *target) {
+		saveFile(*wanted, ^(NSURL *target) {
 			NSError *error = nil;
 			auto *asked = target;
 			if (target) target = behind(target, &error);
@@ -424,7 +448,7 @@ private:
 		if (!requests.allows(Ask::openFiles)) return handler(nil);
 		const auto answer = [handler](PageDialogs::Files files) {
 			auto *urls = [NSMutableArray array];
-			for (const auto &file : files) [urls addObject:[NSURL fileURLWithPath:string(file.native())]];
+			for (const auto &file : files) [urls addObject:fileUrl(file)];
 			handler(urls.count ? urls : nil);
 		};
 		if (const auto open = dialogs.openFiles) // a copy: it may close us
@@ -444,13 +468,15 @@ private:
 		}];
 	}
 
-	void saveFile(NSString *name, void (^handler)(NSURL *)) {
+	void saveFile(const PageFile &wanted, void (^handler)(NSURL *)) {
 		const std::function<void(std::filesystem::path)> answer = [handler](std::filesystem::path file) {
-			handler(file.empty() ? nil : [NSURL fileURLWithPath:string(file.native())]);
+			handler(file.empty() ? nil : fileUrl(file));
 		};
-		if (requests.save([=, this] { showSavePanel(name, answer); }, [=] { answer({}); })) return;
+		if (const int click = wanted.click ? wanted.click : requests.claim(downloads.count()))
+			return requests.saveFor(
+			    click, [=, this, name = wanted.name] { showSavePanel(string(name), answer); }, [=] { answer({}); });
 		answer({});
-		refuse(string(name));
+		refuse(wanted.name);
 	}
 	void showSavePanel(NSString *name, std::function<void(std::filesystem::path)> answer) {
 		if (const auto save = dialogs.saveFile) return save(string(name), requests.add(Ask::save, answer));

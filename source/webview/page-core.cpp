@@ -228,13 +228,15 @@ std::string pageFileName(std::string_view name) {
 	std::string clean;
 	for (size_t i = 0; i < name.size();) {
 		const auto first = static_cast<unsigned char>(name[i]);
-		const size_t length = first < 0x80 ? 1 : first >= 0xf0 && first < 0xf5 ? 4 : first >= 0xe0 ? 3 : 2;
+		const size_t length = first < 0x80 ? 1 : first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : 2;
 		char32_t c = length == 1 ? first : first & (0x7f >> length);
 		bool valid = first < 0x80 || (first >= 0xc2 && first < 0xf5);
 		for (size_t k = 1; k < length && valid; ++k) {
 			valid = i + k < name.size() && (name[i + k] & 0xc0) == 0x80;
 			if (valid) c = c << 6 | (name[i + k] & 0x3f);
 		}
+		// not in more bytes than it needs, which could hide a slash
+		valid = valid && c <= 0x10ffff && (length < 3 || c >= (length == 3 ? 0x800u : 0x10000u));
 		if (!valid) {
 			++i;
 			continue;
@@ -244,9 +246,18 @@ std::string pageFileName(std::string_view name) {
 		const bool hidden = in(0, 0x1f) || in(0x7f, 0x9f) || c == 0xad || c == 0x61c || c == 0x180e ||
 		                    in(0x200b, 0x200c) || in(0x200e, 0x200f) || in(0x2028, 0x202e) || in(0x2060, 0x206f) ||
 		                    in(0xd800, 0xdfff) || c == 0xfeff || in(0xfff0, 0xfffb) || in(0xe0000, 0xe0fff);
+		// empty places, which could hide what comes after them: one space for all in a row
+		const bool blank = c == ' ' || c == 0xa0 || c == 0x34f || in(0x115f, 0x1160) || c == 0x1680 ||
+		                   in(0x17b4, 0x17b5) || in(0x2000, 0x200a) || c == 0x202f || c == 0x205f || c == 0x2800 ||
+		                   c == 0x3000 || c == 0x3164 || c == 0xffa0;
+		const bool atStart = clean.empty() || clean.back() == ' ' || clean.back() == '.';
+		const bool joins = c == 0x200d || in(0xfe00, 0xfe0f); // shows nothing by itself
 		if (c < 0x80 && std::string_view{"<>:\"|?*"}.find(char(c)) != std::string_view::npos)
 			clean += '_'; // for Windows
-		else if (!hidden) clean.append(name.substr(i, length));
+		else if (blank) {
+			if (!clean.empty() && clean.back() != ' ') clean += ' ';
+		} else if (joins && atStart) {
+		} else if (!hidden) clean.append(name.substr(i, length));
 		i += length;
 	}
 	// a leading dot hides a file, and Windows drops dots and spaces at the end
@@ -266,8 +277,8 @@ std::string pageFileName(std::string_view name) {
 	base.erase(base.find_last_not_of(' ') + 1);
 	for (auto &c : base)
 		if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
-	bool device =
-	    base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" || base == "CONIN$" || base == "CONOUT$";
+	bool device = base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" || base == "CONIN$" ||
+	              base == "CONOUT$" || base == "CLOCK$";
 	if (base.rfind("COM", 0) == 0 || base.rfind("LPT", 0) == 0) {
 		const auto number = base.substr(3);
 		device = (number.size() == 1 && number[0] >= '0' && number[0] <= '9') || number == "\xc2\xb9" ||
@@ -408,8 +419,10 @@ std::string PageCore::notAskedToSave(const std::string &fileName, int more) cons
 }
 
 bool PageCore::notice(const std::string &text) const {
-	if (options.dialogs.notice) options.dialogs.notice(text);
-	return options.dialogs.notice || options.dialogs.message;
+	const auto call = options.dialogs.notice; // a copy, and nothing of ours after it: it may close us
+	if (!call) return false;
+	call(text);
+	return true;
 }
 
 bool PageCore::queue(const void *data, size_t size) {
@@ -508,7 +521,8 @@ std::string PageCore::script(const std::string &transport) {
 	// A click on a download, which not every web view tells: address and name
 	window.addEventListener('click', (event) => {
 		const link = event.composedPath().find((e) => e.localName === 'a' && e.hasAttribute('download'))
-		if (link) post('d' + link.href + '\n' + link.download)
+		// half characters (lone surrogates) can't be passed on
+		if (link) post('d' + link.href + '\n' + link.download.replace(/[\ud800-\udfff]/gu, '\ufffd'))
 	}, true)
 
 	// Whether typing goes into a text field

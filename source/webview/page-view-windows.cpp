@@ -550,9 +550,13 @@ private:
 		if (requests.save([=, this] { showSaveDialog(name, answer); }, [=] { answer({}); })) return;
 		answer({});
 		requests.refuse(name);
-		if (requests.hasRefused()) SetTimer(window, kRefused, PageDownloads::again, nullptr); // there may be more
+		waitForRefused(); // there may be more
+	}
+	void waitForRefused() {
+		if (requests.waitsRefused()) SetTimer(window, kRefused, PageDownloads::again, nullptr);
 	}
 	void tellRefused() {
+		waitForRefused(); // for those after these, or if it is too early
 		if (!requests.hasRefused()) return;
 		requests.tellRefused([this](const std::string &name, int more) {
 			showMessage(PageDialogs::Kind::alert, core->notAskedToSave(name, more), "",

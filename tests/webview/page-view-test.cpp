@@ -247,7 +247,7 @@ void testLimits() {
 				    [&](const std::string &name, int more) { did += "!" + name + "+" + std::to_string(more); });
 		};
 		int cancelled = 0;
-		r.savingCancelled = [&] { ++cancelled; };
+		r.savingCancelled = [&](int) { ++cancelled; };
 		r.userInput(at(0));
 		check(r.allows(Ask::link, at(0)) && save('a') && save('b') && save('c'), "a link and three files");
 		same(did, "a", "their dialogs come one after the other");
@@ -265,7 +265,9 @@ void testLimits() {
 		refuse("g"), notice();
 		same(did, "ab-c!e+1", "of which the user hears, once");
 		const auto later = PageRequests::Clock::now() + std::chrono::milliseconds(1100);
-		check(r.savesLeft(later) == 8, "then the click counts");
+		check(r.savesLeft(0, later) == 8, "then the click counts");
+		check(r.waitsRefused() && !r.hasRefused() && r.hasRefused(later + std::chrono::seconds(5)),
+		    "the next message comes a little later");
 	}
 	{
 		PageRequests r;
@@ -276,7 +278,6 @@ void testLimits() {
 			    [] {}, when);
 		};
 		const auto now = PageRequests::Clock::now();
-		const auto after = [&](double seconds) { return now + std::chrono::milliseconds(int(seconds * 1000)); };
 		int taken = 0;
 		for (int click = 0; click < 10; ++click) {
 			r.userInput(now);
@@ -286,15 +287,102 @@ void testLimits() {
 		}
 		check(taken == 8, "ten clicks beside an open dialog: eight files, not 160", std::to_string(taken));
 		for (size_t i = 0; i < dialogs.size(); ++i) dialogs[i]("file");
-		check(dialogs.size() == 8 && !save(now), "a click is one input, not two");
-		r.userInput(after(5)), r.userInputEnds(after(20));
-		check(r.savesLeft(after(79)) == 8 && r.savesLeft(after(81)) == 0, "a minute to make the files");
+		check(dialogs.size() == 8, "one after the other");
+	}
+	{
+		PageRequests r;
+		const auto now = PageRequests::Clock::now();
+		const auto after = [&](double seconds) { return now + std::chrono::milliseconds(int(seconds * 1000)); };
 		const auto message = [&](Text answer) { r.add(Ask::message, text)(std::move(answer)); };
-		r.userInput(after(-100));
+		int taken = 0;
+		r.userInput(after(5));
+		while (r.claim(0, after(5))) ++taken;
+		r.userInputEnds(after(6));
+		check(taken == 8 && !r.claim(0, after(6)), "a click is one input, not two");
+		r.userInput(after(7)), r.userInputEnds(after(20));
+		check(r.savesLeft(0, after(79)) == 8 && r.savesLeft(0, after(81)) == 0, "a minute to make the files");
+		check(r.savesLeft(5, after(79)) == 3 && r.savesLeft(9, after(79)) == 0, "less those that are on their way");
 		message({});
-		check(r.savesLeft(after(-50)) == 8, "a no to a question isn't one to saving");
-		message("");
-		check(r.savesLeft(after(1)) == 1, "a yes allows one again");
+		check(r.savesLeft(0, after(50)) == 8, "a no to a question isn't one to saving");
+		PageRequests late;
+		late.add(Ask::message, text)("");
+		check(late.savesLeft() == 1, "a yes allows one");
+	}
+	{ // files of several clicks
+		PageRequests r;
+		std::string did;
+		std::vector<std::function<void(fs::path)>> dialogs;
+		const auto save = [&](char name) {
+			return r.save(
+			    [&, name] {
+				    did += name;
+				    dialogs.push_back(r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})));
+			    },
+			    [&, name] { did += std::string("-") + name; });
+		};
+		r.userInput(); // for one that takes a while
+		r.userInput();
+		check(save('b') && save('c'), "two files of the second click");
+		r.userInput();
+		check(save('d'), "a third click beside the dialog");
+		dialogs[0]("");
+		same(did, "b-cd", "cancelling drops only the files of the same click");
+		dialogs[1]("file");
+		check(r.savesLeft(0, PageRequests::Clock::now() + std::chrono::milliseconds(1100)) > 0,
+		    "the first click's may come");
+		r.refuse("a");
+		check(r.hasRefused(), "or is told of, if it is too early");
+		int cancelled = 0;
+		PageRequests nag;
+		for (int i = 0; i < 100; ++i) nag.userInput(start);
+		std::function<void(fs::path)> answer;
+		const auto show = [&] { answer = nag.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})); };
+		for (int i = 0; i < 100; ++i) {
+			if (!nag.save(show, [] {}, start + std::chrono::seconds(5))) break;
+			answer("");
+			++cancelled;
+		}
+		check(cancelled == 3, "a hundred clicks: after three cancelled files the page may ask no more",
+		    std::to_string(cancelled));
+	}
+	{ // a file that takes more than a minute, and another click's is cancelled meanwhile
+		PageRequests r;
+		const auto now = PageRequests::Clock::now();
+		r.userInput(now - std::chrono::seconds(70));
+		r.userInput(now);
+		std::function<void(fs::path)> answer;
+		const auto show = [&] { answer = r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})); };
+		check(r.save(show, [] {}), "the second click's file");
+		r.refuse("during");
+		answer("");
+		check(r.hasRefused(), "a late file beside a dialog is told of, though that is cancelled");
+		PageRequests one;
+		one.userInput(now);
+		const auto only = [&] { answer = one.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})); };
+		check(one.save(only, [] {}), "a file");
+		answer("");
+		one.refuse("rest");
+		check(!one.waitsRefused(), "the cancelled click's own files need no message");
+	}
+	{ // messages again and again
+		PageRequests r;
+		std::vector<std::string> told;
+		const auto now = PageRequests::Clock::now();
+		const auto notice = [&](double seconds) {
+			if (!r.hasRefused(now + std::chrono::milliseconds(int(seconds * 1000)))) return false;
+			r.tellRefused([&](const std::string &name, int more) {
+				told.push_back(name + std::to_string(more));
+				r.add(Ask::alert, text)("");
+			});
+			return true;
+		};
+		r.refuse("a");
+		check(notice(0.1), "a file is told of");
+		r.refuse("b"), r.refuse("c");
+		check(!notice(3) && notice(6), "later ones after a pause");
+		r.refuse("d");
+		check(!notice(6) && notice(11), "which gets longer without input");
+		check(told == std::vector<std::string>{"a0", "b1", "d0"}, "none is forgotten", told.back());
 	}
 	{
 		PageRequests r;
@@ -320,23 +408,23 @@ void testLimits() {
 	{ // files WebKit doesn't come with
 		PageDownloads d;
 		std::vector<std::string> missing, lost;
-		d.clicked("blob:a", "A"), d.clicked("blob:b", "B");
-		check(d.take("blob:b", false, "") == "B" && d.count() == 1,
+		d.clicked("blob:a", {"A"}), d.clicked("blob:b", {"B"});
+		check(d.take("blob:b", false, {""})->name == "B" && d.count() == 1,
 		    "the last of two files clicked at once comes by itself");
 		d.check(missing, lost);
 		check(missing == std::vector<std::string>{"blob:a"} && lost.empty(), "the other is asked for again");
-		check(d.take("blob:a", true, "") == "A" && !d.count(), "and comes");
-		check(!d.take("blob:a", true, "") && d.take("blob:c", false, "C") == "C",
+		check(d.take("blob:a", true, {""})->name == "A" && !d.count(), "and comes");
+		check(!d.take("blob:a", true, {}) && d.take("blob:c", false, {"C"})->name == "C",
 		    "not twice, but nothing else is refused");
-		d.clicked("blob:gone", "G");
+		d.clicked("blob:gone", {"G"});
 		for (int i = 0; i < 100 && lost.empty(); ++i) d.check(missing, lost);
 		check(lost == std::vector<std::string>{"G"} && !d.count(), "in the end it is given up, and said");
 		missing.clear();
 		const std::string large = "data:," + std::string(PageDownloads::longest, 'x');
-		d.clicked(large, "L");
+		d.clicked(large, {"L"});
 		d.check(missing, lost);
-		check(
-		    missing.empty() && d.has(large) && d.take(large, false, "") == "L", "a very long address isn't sent again");
+		check(missing.empty() && d.has(large) && d.take(large, false, {""})->name == "L",
+		    "a very long address isn't sent again");
 	}
 	for (const auto &[given, wanted] :
 	    std::vector<std::pair<std::string, std::string>>{{"song.mid", "song.mid"}, {"../../.zshrc", "zshrc"},
@@ -348,8 +436,20 @@ void testLimits() {
 	            "ab"},
 	        {"\xc3\xa9 \xf0\x9f\x8e\xb9.wav", "\xc3\xa9 \xf0\x9f\x8e\xb9.wav"}, {"bad\xff\xc3.txt", "bad.txt"},
 	        {"con", "_con"}, {"NUL.tar.gz", "_NUL.tar.gz"}, {"com1 .txt", "_com1 .txt"},
-	        {"LPT\xc2\xb9", "_LPT\xc2\xb9"}, {"COM10.txt", "COM10.txt"}, {"console", "console"}, {"end. . ", "end"},
-	        {"", ""}})
+	        {"LPT\xc2\xb9", "_LPT\xc2\xb9"}, {"COM10.txt", "COM10.txt"}, {"console", "console"},
+	        {"\xc2\xa0\xe3\x80\x80", ""}, {"\xe3\x85\xa4", ""}, {"\xe2\xa0\x80", ""}, {"\xe2\x80\x8d", ""},
+	        {"a.pdf          .command", "a.pdf .command"}, {"a.pdf\xe2\x80\x83 \xe3\x80\x80.exe", "a.pdf .exe"},
+	        {"\xe0\x80\xaf"
+	         "x",
+	            "x"},
+	        {"\xf0\x80\x80\xaf"
+	         "x",
+	            "x"},
+	        {"\xf4\x90\x80\x80"
+	         "x",
+	            "x"},
+	        {"\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x8e\xa4.wav", "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x8e\xa4.wav"},
+	        {"end. . ", "end"}, {"", ""}})
 		same(pageFileName(given), wanted, "file name");
 	{
 		std::string many;
@@ -1002,6 +1102,109 @@ void testDialogs(bool canReplaceFileDialog) {
 		check(waitFor([&] { return !alone.notices->empty(); }, 5000), "a message without a window is not dropped");
 	}
 #endif
+	{ // half a character: some systems have no UTF-8 for it
+		Page half;
+		half.options.dialogs = dialogs;
+		std::vector<std::string> names;
+		half.options.dialogs.saveFile = [&](const std::string &name, std::function<void(fs::path)> done) {
+			names.push_back(name);
+			done(temporary / "folder" / "half");
+		};
+		half.files["/x"] = "x";
+		half.open();
+		half.view->attach(parent);
+		half.view->setVisible(true);
+		asked.clear();
+		reply = "";
+		same(half.run("(alert('a\\uD800b'), prompt('\\uDC00', '\\uD800'), 'alive')"), "alive",
+		    "a message with half a character");
+		check(asked.size() == 2, "is shown", std::to_string(asked.size()));
+		harness::run(*half.view, downloads({{"\\uD800", "'data:,1'"}}));
+		same(half.run("'alive'"), "alive", "a file nobody clicked for");
+		harness::pump(1500); // the answers above allow it one
+		for (const auto &href : {blob("x"), std::string{"'/x'"}, std::string{"'/%E0%80%AF%F4%90%80%80?\\uD800'"}}) {
+			names.clear();
+			half.clickOnly(downloads({{"a\\uD800b.txt", href}}));
+			check(waitFor([&] { return !names.empty(); }, 5000) && names[0].front() == 'a' &&
+			          names[0].find("b.txt") != std::string::npos,
+			    "a file name with one", names.empty() ? "" : names[0]);
+			harness::pump(200);
+		}
+		names.clear();
+		half.clickOnly(downloads({{"", "'/%E0%80%AF%F4%90%80%80'"}}));
+		check(waitFor([&] { return !names.empty(); }, 5000) && names[0] == "download", "an address that is no text",
+		    names.empty() ? "" : names[0]);
+		reply = {};
+	}
+	{ // the second click's file is cancelled while the first one's is being made
+		Page two;
+		two.options.dialogs = dialogs;
+		std::vector<std::pair<std::string, std::function<void(fs::path)>>> open;
+		two.options.dialogs.saveFile = [&](const std::string &name, std::function<void(fs::path)> done) {
+			open.emplace_back(name, std::move(done));
+		};
+		two.open();
+		two.view->attach(parent);
+		two.view->setVisible(true);
+		two.clickOnly("setTimeout(() => " + downloads({{"slow", blob("x")}}) + ", 3000)");
+		two.clickOnly(downloads({{"quick", blob("x")}}));
+		waitFor([&] { return !open.empty(); }, 5000);
+		if (!open.empty()) open[0].second({});
+		check(waitFor([&] { return open.size() == 2 && open[1].first == "slow"; }, 8000),
+		    "another click's file still comes");
+		two.clickOnly(downloads({{"beside", blob("x")}}));
+		harness::pump(1000);
+		if (open.size() == 2) open[1].second({});
+		check(waitFor([&] { return open.size() == 3 && open[2].first == "beside"; }, 5000),
+		    "also one clicked beside a dialog that is cancelled");
+		if (open.size() == 3) open[2].second({});
+		harness::pump(1100);
+		if (harness::holdKey(*two.view)) { // pressed, and released in another window
+			open.clear();
+			two.clickOnly("0");
+			harness::run(*two.view, downloads({{"k", blob("x")}}));
+			waitFor([&] { return !open.empty(); }, 5000);
+			for (int i = 0; i < 4 && !open.empty(); ++i) { // no click is left
+				open.back().second({});
+				harness::pump(1100);
+				const auto before = open.size();
+				harness::run(*two.view, downloads({{"k" + std::to_string(i), blob("x")}}));
+				harness::pump(800);
+				if (open.size() == before) break;
+			}
+			const auto before = open.size();
+			harness::holdKey(*two.view);
+			harness::run(*two.view, downloads({{"key", blob("x")}}));
+			check(waitFor([&] { return open.size() > before; }, 5000),
+			    "the same key counts again after the focus was away");
+			if (open.size() > before) open.back().second({});
+			harness::pump(1100);
+		}
+	}
+	for (const bool isRefused : {true, false}) { // the host closes the view when it hears of a file that isn't saved
+		Page closing;
+		const std::string own(1000, 'x');
+		size_t alive = 0;
+		closing.options.dialogs.saveFile = [&](const std::string &, std::function<void(fs::path)> done) {
+			done(temporary / "folder");
+		};
+		closing.options.dialogs.notice = [&closing, &alive, own](const std::string &) {
+			closing.view.reset();
+			alive = size_t(std::count(own.begin(), own.end(), 'x'));
+		};
+		closing.open();
+		if (harness::noticesWithoutWindow()) {
+			if (isRefused) harness::run(*closing.view, downloads({{"n", blob("x")}}));
+			else closing.clickOnly(downloads({{"n", blob("x")}}));
+			check(waitFor([&] { return alive == 1000; }, 5000), "closed from inside its notice");
+		}
+	}
+	{
+		PageOptions options; // `message` belongs to the view's host, which may be gone
+		options.dialogs.message = [](auto, const auto &, const auto &, auto) { check(false, "not called"); };
+		const auto page = std::make_shared<PageCore>(options, "wclap", "");
+		check(!page->notice("x"), "without a function for notices the system shows them");
+	}
 	{
 		Page made; // nobody clicked here
 		made.options.dialogs = dialogs;
@@ -1014,6 +1217,8 @@ void testDialogs(bool canReplaceFileDialog) {
 		check(asked.size() == 1 && asked[0].find("\"my file.bin\"") == 1 &&
 		          asked[0].find("from Test Synth") != std::string::npos,
 		    "a file nobody clicked for: said once", asked.empty() ? "" : asked[0]);
+		check(waitFor([&] { return asked.size() == 2; }, 8000) && asked[1].find("from Test Synth") != std::string::npos,
+		    "and the others a little later", asked.empty() ? "" : asked.back());
 		Page flood; // and asks for many
 		flood.options.dialogs = dialogs;
 		flood.open();

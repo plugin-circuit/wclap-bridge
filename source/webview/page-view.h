@@ -35,7 +35,8 @@ struct PageDialogs {
 	    std::function<void(std::optional<std::string>)> done)>
 	    message;
 	// A file couldn't be saved, and there is no window any more to say so in. May come after the view is gone, so it
-	// must not need anything of the view's. If `message` is replaced but this isn't, nobody is told.
+	// must not need anything of the view's. That is why it isn't `message`: if only that is replaced, the system shows
+	// this one (not on Windows). A function that does nothing keeps it quiet.
 	std::function<void(const std::string &text)> notice;
 	std::function<void(const std::string &url)> openLink; // http, https and mailto, in the default browser
 };

@@ -33,6 +33,7 @@ struct IgnoreErrors {
 	}
 };
 
+std::string string(const char *text) { return text ? text : ""; }
 std::string take(char *text) {
 	std::string copy = text ? text : "";
 	g_free(text);
@@ -80,7 +81,7 @@ public:
 		connect(
 		    view, "create", +[](WebKitWebView *, WebKitNavigationAction *action, LinuxPageView *self) -> GtkWidget * {
 			    if (webkit_navigation_action_is_user_gesture(action)) // window.open
-				    self->openLink(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)));
+				    self->openLink(string(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action))));
 			    return nullptr;
 		    });
 		connect(
@@ -137,6 +138,11 @@ public:
 			    return FALSE;
 		    });
 		connect(
+		    view, "focus-out-event", +[](GtkWidget *, GdkEvent *, LinuxPageView *self) -> gboolean {
+			    self->heldKey = -1; // its release goes elsewhere
+			    return FALSE;
+		    });
+		connect(
 		    view, "run-file-chooser",
 		    +[](WebKitWebView *, WebKitFileChooserRequest *request, LinuxPageView *self) -> gboolean {
 			    return self->openFiles(request);
@@ -145,6 +151,7 @@ public:
 		    view, "script-dialog", +[](WebKitWebView *, WebKitScriptDialog *dialog, LinuxPageView *self) -> gboolean {
 			    return self->ask(dialog);
 		    });
+		requests.savingCancelled = [this](int click) { downloads.drop(click); };
 		gtk_widget_show(GTK_WIDGET(view));
 		load();
 	}
@@ -276,7 +283,7 @@ private:
 			const auto keep = owner->core; // the plugin may close us in there
 			auto *sent = webkit_uri_scheme_request_get_http_headers(request);
 			const char *range = sent ? soup_message_headers_get_one(sent, "Range") : nullptr;
-			response = keep->respond(webkit_uri_scheme_request_get_uri(request), range ? range : "");
+			response = keep->respond(string(webkit_uri_scheme_request_get_uri(request)), string(range));
 			if (keep->closed) return g_object_unref(request);
 		}
 		auto *bytes = g_bytes_new(response.body.data(), response.body.size());
@@ -333,46 +340,46 @@ private:
 
 	// --- where the page may go ---
 
-	void openLink(const char *url) {
+	void openLink(const std::string &url) {
 		if (!PageCore::isExternal(url) || !requests.allows(Ask::link)) return;
 		if (const auto open = dialogs.openLink) open(url); // a copy: it may close us
-		else g_app_info_launch_default_for_uri(url, nullptr, nullptr);
+		else g_app_info_launch_default_for_uri(url.c_str(), nullptr, nullptr);
 	}
 
 	gboolean decide(WebKitPolicyDecision *decision, WebKitPolicyDecisionType type) {
 		if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
 			if (webkit_response_policy_decision_is_mime_type_supported(WEBKIT_RESPONSE_POLICY_DECISION(decision)))
 				return FALSE;
-			if (requests.savesLeft() > downloads.count()) webkit_policy_decision_download(decision);
+			if (requests.savesLeft(downloads.count())) webkit_policy_decision_download(decision);
 			else {
 				webkit_policy_decision_ignore(decision);
 				auto *request = webkit_response_policy_decision_get_request(WEBKIT_RESPONSE_POLICY_DECISION(decision));
-				refuse(core->takeDownloadName(webkit_uri_request_get_uri(request)));
+				refuse(core->takeDownloadName(string(webkit_uri_request_get_uri(request))));
 			}
 			return TRUE;
 		}
 		auto *action =
 		    webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
-		const std::string url = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
+		const auto url = string(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)));
 		const bool clicked = webkit_navigation_action_is_user_gesture(action);
 		if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
 			webkit_policy_decision_ignore(decision);
-			if (clicked) openLink(url.c_str());
+			if (clicked) openLink(url);
 			return TRUE;
 		}
 		if (core->isDownload(url)) {
 			const bool served = core->isServed(url); // WebKit's downloads know nothing of our scheme
 			if (served || PageDownloads::isOurs(url)) {
-				const auto name = core->takeDownloadName(url);
-				const bool mayAsk = requests.savesLeft() > downloads.count();
-				if (served || !mayAsk) webkit_policy_decision_ignore(decision);
-				if (!mayAsk) refuse(name);
-				else if (served) saveServed(url, name);
+				const PageFile wanted{core->takeDownloadName(url), requests.claim(downloads.count())};
+				const bool ignore = served || !wanted.click;
+				if (ignore) webkit_policy_decision_ignore(decision);
+				if (!wanted.click) refuse(wanted.name);
+				else if (served) saveServed(url, wanted);
 				else {
-					downloads.clicked(url, name);
+					downloads.clicked(url, wanted);
 					checkLater();
 				}
-				return served || !mayAsk;
+				return ignore;
 			}
 		}
 		if (core->isOwnPage(url)) return FALSE;
@@ -380,7 +387,7 @@ private:
 			if (url.rfind(inner, 0) == 0) return FALSE;
 		// WebKitGTK doesn't tell which frame this is for, so other sites don't get into frames either
 		webkit_policy_decision_ignore(decision);
-		if (clicked) openLink(url.c_str());
+		if (clicked) openLink(url);
 		return TRUE;
 	}
 
@@ -411,7 +418,8 @@ private:
 		return error ? error.message() : "";
 	}
 	static std::string whyNotSaved(const std::filesystem::path &target, const std::string &why) {
-		return "\"" + target.filename().string() + "\" couldn't be saved." + (why.empty() ? "" : "\n" + why);
+		return "\"" + take(g_filename_display_name(target.filename().c_str())) + "\" couldn't be saved." +
+		       (why.empty() ? "" : "\n" + why);
 	}
 	void notSaved(const std::filesystem::path &target, const std::string &why) {
 		requests.tell([this, text = whyNotSaved(target, why)] { showAlert(text); });
@@ -458,19 +466,19 @@ private:
 	}
 	void refuse(const std::string &name) {
 		requests.refuse(name);
-		if (requests.hasRefused()) checkLater();
+		if (requests.waitsRefused()) checkLater();
 	}
 	void check() {
 		std::vector<std::string> missing, lost;
 		downloads.check(missing, lost);
+		for (const auto &name : lost) requests.refuse(name);
 		checking = 0;
-		if (downloads.count()) checkLater();
+		if (downloads.count() || requests.waitsRefused()) checkLater();
 		for (const auto &url : missing) {
 			auto *download = webkit_web_view_download_uri(view, url.c_str());
 			g_object_set_data(G_OBJECT(download), kAgain, download);
 			g_object_unref(download); // WebKit keeps it until it is done
 		}
-		for (const auto &name : lost) requests.refuse(name);
 		if (requests.hasRefused())
 			requests.tellRefused([this](const std::string &name, int more) {
 				showAlert(core->notAskedToSave(name, more));
@@ -478,26 +486,24 @@ private:
 	}
 	static std::string addressOf(WebKitDownload *download) {
 		auto *request = webkit_download_get_request(download);
-		const char *url = request ? webkit_uri_request_get_uri(request) : nullptr;
-		return url ? url : "";
+		return request ? string(webkit_uri_request_get_uri(request)) : "";
 	}
 	static gboolean decideDestination(WebKitDownload *download, char *suggested, gpointer) {
 		auto *owner = ownerOf(webkit_download_get_web_view(download));
 		const auto url = addressOf(download);
-		std::optional<std::string> name;
+		std::optional<PageFile> wanted;
 		if (owner) {
 			const bool again = g_object_get_data(G_OBJECT(download), kAgain);
-			const auto known = owner->downloads.has(url) || again
-			                       ? ""
-			                       : owner->core->takeDownloadName(url, suggested ? suggested : "");
-			name = owner->downloads.take(url, again, known);
+			const auto known =
+			    owner->downloads.has(url) || again ? "" : owner->core->takeDownloadName(url, string(suggested));
+			wanted = owner->downloads.take(url, again, {known});
 		}
-		if (!name) {
+		if (!wanted) {
 			webkit_download_cancel(download);
 			return TRUE;
 		}
 		g_object_ref(download);
-		owner->saveFile(*name, [download, page = owner->core](std::filesystem::path target) {
+		owner->saveFile(*wanted, [download, page = owner->core](std::filesystem::path target) {
 			std::string why;
 			const auto behind = pageSaveTarget(target, why);
 			if (target.empty() || !behind) {
@@ -506,8 +512,9 @@ private:
 				webkit_download_cancel(download);
 			} else {
 				auto *saving = new Download{*behind, besides(*behind), "", page};
-				g_signal_connect(download, "failed",
-				    G_CALLBACK(+[](WebKitDownload *, GError *error, Download *d) { d->error = error->message; }),
+				g_signal_connect(download, "failed", G_CALLBACK(+[](WebKitDownload *, GError *error, Download *d) {
+					d->error = string(error->message);
+				}),
 				    saving);
 				// comes after "failed", too
 				g_signal_connect_data(
@@ -528,8 +535,8 @@ private:
 		return TRUE;
 	}
 
-	void saveServed(const std::string &url, const std::string &name) {
-		saveFile(name, [this, page = core, url](std::filesystem::path target) {
+	void saveServed(const std::string &url, const PageFile &wanted) {
+		saveFile(wanted, [this, page = core, url](std::filesystem::path target) {
 			if (target.empty()) return;
 			const auto response = page->respond(url, "");
 			if (page->closed) return;
@@ -549,10 +556,12 @@ private:
 		});
 	}
 
-	void saveFile(const std::string &name, std::function<void(std::filesystem::path)> answer) {
-		if (requests.save([=, this] { showSaveDialog(name, answer); }, [=] { answer({}); })) return;
+	void saveFile(const PageFile &wanted, std::function<void(std::filesystem::path)> answer) {
+		if (const int click = wanted.click ? wanted.click : requests.claim(downloads.count()))
+			return requests.saveFor(
+			    click, [=, this, name = wanted.name] { showSaveDialog(name, answer); }, [=] { answer({}); });
 		answer({});
-		refuse(name);
+		refuse(wanted.name);
 	}
 	void showSaveDialog(const std::string &name, std::function<void(std::filesystem::path)> answer) {
 		if (const auto save = dialogs.saveFile) return save(name, requests.add(Ask::save, std::move(answer)));
@@ -611,7 +620,7 @@ private:
 		const char *initial =
 		    kind == PageDialogs::Kind::prompt ? webkit_script_dialog_prompt_get_default_text(dialog) : nullptr;
 		webkit_script_dialog_ref(dialog);
-		show(kind, webkit_script_dialog_get_message(dialog), initial ? initial : "",
+		show(kind, string(webkit_script_dialog_get_message(dialog)), string(initial),
 		    requests.add<Answer>(
 		        kind == PageDialogs::Kind::alert ? Ask::alert : Ask::message, [dialog, kind](Answer answer) {
 			        if (kind == PageDialogs::Kind::confirm)

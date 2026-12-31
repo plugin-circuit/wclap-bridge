@@ -57,6 +57,25 @@ void input(PageView &view) {
 }
 bool canInput() { return true; }
 bool finishesWithoutView() { return true; }
+bool noticesWithoutWindow() { return false; }
+bool holdKey(PageView &view) {
+	auto *widget = GTK_WIDGET(web(view));
+	auto *gdk = gtk_widget_get_window(widget);
+	auto *press = gdk_event_new(GDK_KEY_PRESS);
+	press->key.window = GDK_WINDOW(g_object_ref(gdk));
+	press->key.keyval = GDK_KEY_F9;
+	press->key.hardware_keycode = 75;
+	press->key.time = GDK_CURRENT_TIME;
+	gdk_event_set_device(press, gdk_seat_get_keyboard(gdk_display_get_default_seat(gdk_display_get_default())));
+	gtk_widget_event(widget, press);
+	gdk_event_free(press);
+	auto *away = gdk_event_new(GDK_FOCUS_CHANGE);
+	away->focus_change.window = GDK_WINDOW(g_object_ref(gdk));
+	away->focus_change.in = FALSE;
+	gtk_widget_event(widget, away);
+	gdk_event_free(away);
+	return true;
+}
 bool kill(PageView &view) {
 	webkit_web_view_terminate_web_process(web(view));
 	return true;
