@@ -230,7 +230,7 @@ public:
 		if (!savesLeft(others, now)) return {name};
 		const auto click = std::find_if(clicks.rbegin(), clicks.rend(), [&](const auto &c) { return allows(c, now); });
 		--click->saves;
-		return {name, click->number, isOnly(click->number)};
+		return {name, click->number, clicks.size() == 1};
 	}
 	// `show` asks where to save, once no dialog is open; `drop` comes instead if the user cancels one of the same click
 	// before it.
@@ -249,9 +249,9 @@ public:
 	// because the user has cancelled one.
 	void refuse(const std::string &name, Clock::time_point now = Clock::now()) {
 		// Of which click it is matters if the user cancels that one: then it needs no message
-		const bool isSure = !clicks.empty() && isOnly(clicks.back().number);
+		const bool isSure = clicks.size() == 1;
 		const bool wasCancelled = !clicks.empty() && clicks.back().isCancelled && now <= clicks.back().until;
-		if (isSure && wasCancelled && clicks.back().isDone) return;
+		if (isSure && wasCancelled) return;
 		const bool isPause = savingRefused && now - *savingRefused < pauseAfterRefusal;
 		addRefused(name, isSure ? clicks.back().number : 0, wasCancelled || isPause);
 	}
@@ -319,7 +319,6 @@ private:
 		int number, saves;
 		Clock::time_point until;
 		bool isCancelled; // no more dialogs
-		bool isDone;      // cancelled, and surely this one: no more files are missed
 	};
 	std::map<int, std::function<void()>> open;
 	std::deque<Question> waiting;
@@ -338,14 +337,8 @@ private:
 	std::optional<Clock::time_point> input, refused, savingRefused; // input: not used yet
 
 	void allowSaving(int saves, Clock::time_point now) {
-		clicks.push_back({++lastClick, saves, now + inputCountsForSaving, false, false});
-		if (clicks.size() <= size_t(clicksKept)) return;
-		const auto old = std::find_if(clicks.begin(), clicks.end(), [](const auto &c) { return c.isDone; });
-		clicks.erase(old == clicks.end() ? clicks.begin() : old);
-	}
-	// Whether no other click can still have files coming, however late
-	bool isOnly(int number) const {
-		return std::all_of(clicks.begin(), clicks.end(), [&](const auto &c) { return c.number == number || c.isDone; });
+		clicks.push_back({++lastClick, saves, now + inputCountsForSaving, false});
+		if (clicks.size() > size_t(clicksKept)) clicks.pop_front();
 	}
 	void addRefused(const std::string &name, int click, bool cancelled) {
 		if (!refusedFiles++) {
@@ -401,10 +394,7 @@ private:
 		for (auto &click : clicks) {
 			if (click.number != number) continue;
 			if (agreed) click.until = now + inputCountsForSaving; // for its other files
-			else {
-				click.isCancelled = true;
-				click.isDone = click.isDone || askingIsSure;
-			}
+			else click.isCancelled = true;
 		}
 		if (agreed) return dropped;
 		savingRefused = now;

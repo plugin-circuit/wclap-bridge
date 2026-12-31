@@ -447,6 +447,24 @@ void testLimits() {
 			});
 		check(dialogs.size() == 3 || byCancel, "B's file isn't lost without a word");
 	}
+	{ // both files of export A are cancelled, the second one after B's click
+		PageRequests r;
+		const auto now = PageRequests::Clock::now();
+		const auto at = [&](int seconds) { return now + std::chrono::seconds(seconds); };
+		std::vector<std::function<void(fs::path)>> dialogs;
+		const auto show = [&] {
+			dialogs.push_back(r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})));
+		};
+		r.userInput(now);
+		check(r.save("a1", show, [] {}, now), "A's first");
+		r.userInput(at(1));
+		dialogs[0]("");
+		check(r.save("a2", show, [] {}, at(3)), "A's second, late");
+		dialogs[1]("");
+		check(!r.save("b", show, [] {}, at(6)), "no dialog after two were cancelled");
+		r.refuse("b", at(6));
+		check(r.hasRefused(at(6)), "but the user hears of B's file");
+	}
 	{ // any order of clicks, files and answers: never more is lost without a word than the user cancelled
 		unsigned seed = 7;
 		const auto random = [&](int n) {
@@ -460,7 +478,7 @@ void testLimits() {
 				bool isGone;
 			};
 			PageRequests r;
-			const auto now = PageRequests::Clock::now();
+			auto now = PageRequests::Clock::now();
 			std::vector<File> files;
 			std::vector<std::pair<int, std::function<void(fs::path)>>> dialogs;
 			std::vector<bool> cancelled(20);
@@ -482,6 +500,7 @@ void testLimits() {
 			};
 			const int steps = 6 + random(9);
 			for (int i = 0; i < steps; ++i) {
+				now += std::chrono::seconds(random(2) * (run % 2 ? 2 : 25)); // longer than the pause after a cancel
 				const int what = random(6);
 				if (what == 0) ++clicks, r.userInput(now);
 				else if (what == 4) answer(random(2));
