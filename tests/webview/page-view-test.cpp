@@ -713,7 +713,8 @@ void testFiles() {
 	}
 	Page data(
 	    "com.example.data", "data:text/html,<script>window.parent.postMessage(new Uint8Array([104,105]),'*')</script>");
-	check(data.open("hi"), "data: page");
+	const bool opened = data.open("hi");
+	check(opened, "data: page", opened ? "" : harness::whyNoMessage(*data.view));
 }
 
 void testMessages() {
@@ -837,10 +838,16 @@ void testSharedWorld() {
 	    "(() => { let all = ''; for (const t of log) if (t[0] === 'k') all += t + ' '; return all })()";
 	page.run("(document.dispatchEvent(new KeyboardEvent('keydown', {key: 'x', keyCode: 88})), 0)");
 	same(page.run(keys), "", "made-up keys aren't reported");
-	if (harness::unusedKeys(*page.view, parent, ' ') < 0) skip("keys");
-	else
-		same(page.run(keys), "kd,32,0 ku,32,0 ",
-		    "the key that was pressed is reported, once, whatever the page replaced");
+	if (!harness::pressInPage(*page.view, parent, ' ')) skip("keys");
+	else {
+		// the script reports after a timer, for which a page that isn't seen may have to wait a second
+		const auto reported = [&] { return page.run(keys) == "kd,32,0 ku,32,0 "; };
+		const bool inTime = waitFor(reported, 5000);
+		check(inTime, "the key that was pressed is reported, once, whatever the page replaced",
+		    page.run("document.visibilityState + ': ' + log.join('|')"));
+		harness::pump(1500);
+		check(reported(), "and not again");
+	}
 
 	// a browser that doesn't let go of its object
 	const std::string refusing =
@@ -1584,8 +1591,16 @@ void testLook() {
 	         " addEventListener('keydown', (e) => { keys.push(e.key); if (use) e.preventDefault() }),"
 	         " addEventListener('keyup', (e) => use && e.preventDefault()), 0)");
 	const int space = harness::unusedKeys(*page.view, parent, ' ');
-	if (space < 0) skip("keys");
-	else {
+	if (space < 0) {
+		skip("keys for the host: " + harness::whyNoKeys());
+		page.run("(keys.length = 0, 0)");
+		if (harness::pressInPage(*page.view, parent, ' ')) {
+			same(page.run("keys.join()"), " ", "the page gets the space bar");
+			page.run("(field.focus(), 0)");
+			harness::pressInPage(*page.view, parent, 'a');
+			same(page.run("field.value"), "a", "and a text field what is typed");
+		}
+	} else {
 		check(space == 2, "the host gets the space bar if the page doesn't use it", std::to_string(space));
 		same(page.run("keys.join()"), " ", "after the page has seen it");
 		page.run("window.use = true");

@@ -161,4 +161,8 @@ int transparent(PageView &view) {
 int grantsPointerLock(PageView &) { return -1; }
 int copies(const std::string &, void *) { return -1; }
 
+std::string whyNoKeys() { return "needs a person"; }
+bool pressInPage(PageView &view, void *parent, char key) { return unusedKeys(view, parent, key) >= 0; }
+std::string whyNoMessage(PageView &) { return ""; }
+
 } // namespace harness

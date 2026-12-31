@@ -11,6 +11,18 @@
 
 #include <thread>
 
+namespace wclap {
+// Instead of wclap-cpp's own: `return {*arena, std::move(arena)}` needs its arguments from left to right, and MSVC moves
+// the pointer first. Goes when that is fixed there.
+template <>
+inline typename MemoryArena<::Instance, WCLAP_BRIDGE_IS64>::Scoped
+MemoryArenaPool<::Instance, WCLAP_BRIDGE_IS64>::scoped() {
+	auto arena = getOrCreate();
+	auto &borrowed = *arena;
+	return {borrowed, std::move(arena)};
+}
+} // namespace wclap
+
 namespace WCLAP_BRIDGE_NAMESPACE {
 
 using namespace WCLAP_API_NAMESPACE;

@@ -37,6 +37,10 @@ bool hasClipboardToItself(); // false on a system somebody works on
 // The rest returns -1 where it can't be tested without a person
 // Presses and releases a key in the page: how many of the two events the host got
 int unusedKeys(PageView &view, void *parent, char key);
+std::string whyNoKeys(); // why it can't be tested here
+// Only for the page: the engine says there was a key, which the system needn't know of. False: can't be tested
+bool pressInPage(PageView &view, void *parent, char key);
+std::string whyNoMessage(PageView &view); // for a page that says nothing: what the engine tells of it
 int quarantined(const std::string &file); // marked as from the web
 int transparent(PageView &view);          // 1 if nothing is drawn where the page draws nothing
 int grantsPointerLock(PageView &view);

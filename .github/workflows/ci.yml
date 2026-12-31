@@ -73,16 +73,6 @@ jobs:
           cd build
           ctest --output-on-failure -C Release
 
-      - name: Test the web view on its own
-        if: ${{ !cancelled() }}
-        timeout-minutes: 20
-        shell: bash
-        run: |
-          cmake -S tests/webview -B build-webview -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-webview --config Release --parallel
-          if [ "$RUNNER_OS" = "Linux" ]; then run="dbus-run-session xvfb-run -a"; fi
-          $run ctest --test-dir build-webview -C Release --verbose # says what was skipped
-
       - name: Build bridge plugin (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -191,3 +181,16 @@ jobs:
           echo "Validating: $($CLAP_PLUGIN.FullName)"
           .\clap-validator.exe validate $CLAP_PLUGIN.FullName --only-failed
         continue-on-error: true
+
+      # last, so that a failure here doesn't hide the plugin's results
+      - name: Test the web view on its own
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        env:
+          WEBVIEW_TEST_REAL_KEYS: 1 # on Windows: nobody is typing on a runner
+        shell: bash
+        run: |
+          cmake -S tests/webview -B build-webview -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-webview --config Release --parallel
+          if [ "$RUNNER_OS" = "Linux" ]; then run="dbus-run-session xvfb-run -a"; fi
+          $run ctest --test-dir build-webview -C Release --verbose # says what was skipped
