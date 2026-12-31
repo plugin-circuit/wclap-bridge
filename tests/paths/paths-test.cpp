@@ -1,6 +1,7 @@
 // Paths that aren't plain ASCII, all the way from the API to the file system: the bridge plugin's scan, opening a WCLAP,
 // the directories it gets, and Wasmtime's compile cache. On Windows no code page has all of these characters.
 
+#include "bundle-file.h"
 #include "find-wclaps.h"
 #include "wclap-bridge.h"
 
@@ -23,10 +24,7 @@ static void check(bool ok, const std::string &what) {
 	if (!ok) ++failures;
 }
 
-static std::string utf8(const fs::path &path) {
-	const auto text = path.u8string();
-	return {text.begin(), text.end()};
-}
+using wclap_bridge::utf8;
 static std::string read(const fs::path &file) {
 	std::ifstream in{file, std::ios::binary};
 	return in ? std::string{std::istreambuf_iterator<char>{in}, {}} : "(no file)";
@@ -127,6 +125,14 @@ static void run(const fs::path &home) {
 	check(findWclaps(utf8(bundle / "module.wasm")).empty(), "none in a file");
 	check(findWclaps(utf8(home / "nothing")).empty(), "none in a folder that isn't there");
 	check(findWclaps("\xff\xfe").empty(), "none in a path that isn't UTF-8");
+	check(!wclap_open("\xff\xfe"), "nor does it open, or throw");
+	std::string served;
+	const clap_ostream stream{&served, [](const clap_ostream *to, const void *data, uint64_t size) {
+		static_cast<std::string *>(to->ctx)->append(static_cast<const char *>(data), size);
+		return int64_t(size);
+	}};
+	check(wclap_bridge::serveBundleFile(bundle / file, &stream) && served == "copied", "a page gets a file of its bundle");
+	check(!wclap_bridge::serveBundleFile(bundle / fs::u8path(name + ".js"), &stream), "one that is missing is only said");
 	const auto path = std::count(found.begin(), found.end(), utf8(bundle)) ? utf8(bundle) : "(not found)";
 	check(path == utf8(bundle), "with its path in UTF-8: " + path);
 

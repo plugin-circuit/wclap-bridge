@@ -10,6 +10,7 @@
 #include <string_view>
 #include <fstream>
 
+#include "../bundle-file.h"
 #include "../webview/page-core.h"
 #include "../webview/page-gui.h"
 
@@ -1595,6 +1596,14 @@ private:
 	}
 	// `requestPath` may be percent-encoded, with ?query and #hash
 	bool webview_get_resource(const char *requestPath, char *mime, uint32_t mimeCapacity, const clap_ostream *ostream) {
+		try { // nothing may be thrown into the host or the web view, and the page may ask for any name
+			return getResource(requestPath, mime, mimeCapacity, ostream);
+		} catch (const std::exception &e) {
+			std::cerr << "WCLAP: couldn't serve a file: " << e.what() << std::endl;
+			return false;
+		}
+	}
+	bool getResource(const char *requestPath, char *mime, uint32_t mimeCapacity, const clap_ostream *ostream) {
 		const auto path = wclap_bridge::decodePagePath(requestPath);
 		if (!path || path->empty() || (*path)[0] != '/') return false; // it would leave its directory
 		if (wasFileUri) return serveFile(*path, mime, mimeCapacity, ostream);
@@ -1612,35 +1621,7 @@ private:
 			mime[mimeCapacity - 1] = 0;
 		}
 
-		std::ifstream stream{*mapped, std::ios::binary|std::ios::ate};
-		if (!stream) {
-			std::cerr << "WCLAP: couldn't open file: " << *mapped << std::endl;
-			return false;
-		}
-		
-		std::vector<char> buffer;
-		auto bufferSize = stream.tellg();
-		if (bufferSize > 100*1024*1024) {
-			std::cerr << "WCLAP: refused to serve webview UI resource of > 100MB: " << bufferSize << std::endl;
-			return false; // This is a webview UI, 100MB max file-size is more than generous
-		}
-		buffer.resize(bufferSize); // we opened at the end, so this is the file size
-		stream.seekg(0);
-		// Read entire file into memory at once
-		if (stream.read(buffer.data(), buffer.size())) {
-			size_t index = 0;
-			while (index < buffer.size()) {
-				auto result = ostream->write(ostream, (const void *)(buffer.data() + index), uint64_t(buffer.size() - index));
-				if (result <= 0) {
-					std::cerr << "WCLAP: failed to write to stream: " << result << std::endl;
-					return false;
-				}
-				index += result;
-			}
-			return true;
-		}
-		std::cerr << "WCLAP: couldn't read file: " << *mapped << std::endl;
-		return false;
+		return wclap_bridge::serveBundleFile(*mapped, ostream);
 	}
 	bool webviewGetResourceFromPlugin(const char *path, char *mime, uint32_t mimeCapacity, const clap_ostream *ostream) {
 		auto scoped = module.arenaPool.scoped();

@@ -204,6 +204,12 @@ void testCore() {
 	same(range("bytes=3-99"), "206 34", "part past the end");
 	same(range("bytes=9-"), "200 01234", "part outside");
 	same(range("bytes=-"), "200 01234", "bad range");
+	auto failing = options;
+	failing.fetch = [](const std::string &) -> std::optional<PageResource> {
+		throw std::runtime_error("no name for it");
+	};
+	check(std::make_shared<PageCore>(failing, "wclap", "")->respond("wclap://id.a/x", "").status == 404,
+	    "an exception in the plugin's files doesn't get into the web view");
 	check(core->respond("wclap://id.b/x", "").status == 404, "another plugin's address");
 	check(core->respond("wclap://id.a.evil/x", "").status == 404, "an address that only starts alike");
 	check(core->isOwnPage("wclap://id.a/other.html") && !core->isOwnPage("wclap://id.b/") &&

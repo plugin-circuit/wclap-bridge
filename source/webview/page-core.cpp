@@ -322,7 +322,9 @@ PageResponse PageCore::respond(const std::string &url, const std::string &rangeH
 	if (isServed(url)) {
 		path = url.substr(origin.size(), url.find('#') - origin.size());
 		if (path.empty() || path[0] != '/') path.insert(0, "/");
-		if (options.fetch) resource = options.fetch(path);
+		try { // nothing may be thrown into the web view
+			if (options.fetch) resource = options.fetch(path);
+		} catch (const std::exception &) { resource.reset(); }
 	}
 	auto &headers = response.headers;
 	// each start gets the files as they are now: plugins are updated, and served at no cost
