@@ -109,45 +109,30 @@ jobs:
           echo "=== Plugin ==="
           dir plugin\build\
 
-      # Download test .wclap plugin for validation
-      # Using clack_plugin_polysynth (Rust CLAP synth) for comprehensive testing
-      # - Implements audio-ports, note-ports, params, state extensions
-      # - Enables 29 validation tests (vs 16 for gain, 7 for hello-clap)
-      - name: Install test WCLAP plugin (macOS)
-        if: runner.os == 'macOS'
+      # A small synth of ours, by fixed release and hash: notes, parameters, state, audio
+      - name: Install test WCLAP plugin
+        shell: bash
         run: |
-          curl -L -o clack_plugin_polysynth.wasm \
-            https://github.com/Signalsmith-Audio/wasm-clap-browserhost/raw/main/plugin/clack_plugin_polysynth.wasm
-          mkdir -p ~/Library/Audio/Plug-Ins/WCLAP/clack-polysynth.wclap
-          mv clack_plugin_polysynth.wasm ~/Library/Audio/Plug-Ins/WCLAP/clack-polysynth.wclap/module.wasm
-          echo "Installed test WCLAP:"
-          ls -la ~/Library/Audio/Plug-Ins/WCLAP/clack-polysynth.wclap/
-
-      - name: Install test WCLAP plugin (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          curl -L -o clack_plugin_polysynth.wasm \
-            https://github.com/Signalsmith-Audio/wasm-clap-browserhost/raw/main/plugin/clack_plugin_polysynth.wasm
-          mkdir -p ~/.wclap/clack-polysynth.wclap
-          mv clack_plugin_polysynth.wasm ~/.wclap/clack-polysynth.wclap/module.wasm
-          echo "Installed test WCLAP:"
-          ls -la ~/.wclap/clack-polysynth.wclap/
-
-      - name: Install test WCLAP plugin (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          Invoke-WebRequest -Uri "https://github.com/Signalsmith-Audio/wasm-clap-browserhost/raw/main/plugin/clack_plugin_polysynth.wasm" -OutFile clack_plugin_polysynth.wasm
-          $wclapDir = "$env:LOCALAPPDATA\Programs\Common\WCLAP\clack-polysynth.wclap"
-          New-Item -ItemType Directory -Force -Path $wclapDir
-          Move-Item clack_plugin_polysynth.wasm "$wclapDir\module.wasm"
-          echo "Installed test WCLAP:"
-          dir $wclapDir
+          set -euo pipefail
+          url=https://github.com/plugin-circuit-external/kars/releases/download/1.1.0.webclap/kars-1.1.0.webclap.tar.gz
+          hash=2027d2ca68691b9adf0bad20d989c2b0a992bc1c153beaee8d2a2bb708973b30
+          curl -fL --retry 3 -o kars.tar.gz "$url"
+          got=$( (sha256sum kars.tar.gz 2>/dev/null || shasum -a 256 kars.tar.gz) | cut -d' ' -f1)
+          [ "$got" = "$hash" ] || { echo "wrong download: $got"; exit 1; }
+          case "$RUNNER_OS" in
+            macOS) folder="$HOME/Library/Audio/Plug-Ins/WCLAP" ;;
+            Linux) folder="$HOME/.wclap" ;;
+            Windows) folder="$(cygpath "$LOCALAPPDATA")/Programs/Common/WCLAP" ;;
+          esac
+          mkdir -p "$folder"
+          tar xzf kars.tar.gz -C "$folder"
+          ls -la "$folder/kars.wclap/module.wasm"
 
       # Validate plugin with clap-validator
       - name: Download clap-validator (macOS)
         if: runner.os == 'macOS'
         run: |
-          curl -L -o clap-validator.tar.gz \
+          curl -fL -o clap-validator.tar.gz \
             https://github.com/free-audio/clap-validator/releases/download/0.3.2/clap-validator-0.3.2-macos-universal.tar.gz
           tar xzf clap-validator.tar.gz
           mv binaries/clap-validator .
@@ -156,7 +141,7 @@ jobs:
       - name: Download clap-validator (Linux)
         if: runner.os == 'Linux'
         run: |
-          curl -L -o clap-validator.tar.gz \
+          curl -fL -o clap-validator.tar.gz \
             https://github.com/free-audio/clap-validator/releases/download/0.3.2/clap-validator-0.3.2-ubuntu-18.04.tar.gz
           tar xzf clap-validator.tar.gz
           chmod +x clap-validator
@@ -167,20 +152,17 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/free-audio/clap-validator/releases/download/0.3.2/clap-validator-0.3.2-windows.zip" -OutFile clap-validator.zip
           Expand-Archive -Path clap-validator.zip -DestinationPath .
 
-      - name: Validate CLAP plugin (Unix)
-        if: runner.os != 'Windows'
+      - name: Validate CLAP plugin
+        shell: bash
+        # On Windows its result is only shown until it has been seen to work there
+        continue-on-error: ${{ runner.os == 'Windows' }}
         run: |
-          CLAP_PLUGIN=$(find plugin/build -name "*.clap" -type f -o -name "*.clap" -type d | head -1)
-          echo "Validating: $CLAP_PLUGIN"
-          ./clap-validator validate "$CLAP_PLUGIN" --only-failed || true
-
-      - name: Validate CLAP plugin (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          $CLAP_PLUGIN = Get-ChildItem -Path plugin\build -Recurse -Filter "*.clap" | Select-Object -First 1
-          echo "Validating: $($CLAP_PLUGIN.FullName)"
-          .\clap-validator.exe validate $CLAP_PLUGIN.FullName --only-failed
-        continue-on-error: true
+          set -o pipefail
+          plugin=$(find plugin/build -name "*.clap" | head -1)
+          echo "Validating: $plugin"
+          ./clap-validator validate "$plugin" 2>&1 | tee validator.txt
+          # without the test plugin it would pass, too, with next to nothing tested
+          grep -q "wclap:studio.kx.distrho.Kars" validator.txt || { echo "The test plugin wasn't loaded"; exit 1; }
 
       # last, so that a failure here doesn't hide the plugin's results
       - name: Test the web view on its own

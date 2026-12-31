@@ -37,6 +37,7 @@ std::string stringFromPWSTR(PWSTR pwstr) {
 	std::string result;
 	result.resize(length);
 	WideCharToMultiByte(CP_UTF8, 0, pwstr, -1, result.data(), length, nullptr, nullptr);
+	if (!result.empty()) result.pop_back(); // the length includes the terminating zero
 	return result;
 }
 void scanWclapDirectories() {
