@@ -77,6 +77,8 @@ public:
 
 	bool isServed(std::string_view url) const;  // one of our files
 	bool isOwnPage(std::string_view url) const; // the main frame may show it
+	// The same, but of data: pages only the start page. For web views that leave its address as it is.
+	bool isOwnExactPage(std::string_view url) const;
 	// Whether a message or question is from our page, by the address WebView2 gives for it
 	bool isOwnMessage(std::string_view source, const PageVisit &visit) const;
 	static bool isExternal(std::string_view url); // the default browser may open it

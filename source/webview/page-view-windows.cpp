@@ -429,7 +429,7 @@ private:
 			        LPWSTR uri = nullptr;
 			        event->get_Uri(&uri);
 			        const auto url = take(uri);
-			        if (core->isOwnPage(url)) {
+			        if (core->isOwnExactPage(url)) {
 				        UINT64 number = 0;
 				        event->get_NavigationId(&number);
 				        return visit.starts(number, url);

@@ -241,6 +241,11 @@ void testVisit() {
 	options.start = "/index.html";
 	const PageCore served(options, "https", ".localhost");
 	const std::string blank = "about:blank";
+	check(data.isOwnExactPage("data:text/html,x") && data.isOwnExactPage("data:text/html,x#there") &&
+	          !data.isOwnExactPage("data:text/html,y") && !data.isOwnExactPage("data:text/html,"),
+	    "of data: pages only the start page");
+	check(served.isOwnExactPage("https://id.a.localhost/other.html") && !served.isOwnExactPage("data:text/html,x"),
+	    "of files all");
 	PageVisit visit;
 	check(!data.isOwnMessage(blank, visit), "about:blank before our page is there");
 	visit.open();
@@ -844,13 +849,15 @@ void testFiles() {
 	talking.run("(location.href = 'about:blank', 0)");
 	harness::pump(500);
 	same(talking.run("location.protocol"), "data:", "it can't go to about:blank");
-	// To see in CI whether WebView2 leaves the address as it is, so that PageVisit could compare the first one, too
+	talking.run("(location.href = 'data:text/html,other', 0)");
+	harness::pump(500);
+	same(talking.run("typeof say"), "function", "nor to another data: page");
+	// WebView2 has to leave the address as it is, see isOwnExactPage()
 	const auto told = harness::whyNoMessage(*talking.view);
 	if (told.empty()) return;
 	const auto start = PageCore(talking.options, "https", ".localhost").startUrl;
-	const bool isSame = told.find("[" + start + "]") != std::string::npos;
-	std::printf("     its address when it loads again is %s\n",
-	    isSame ? "unchanged" : ("CHANGED: ours " + start + ", told " + told).c_str());
+	check(told.find("[" + start + "]") != std::string::npos, "its address when it loads again is unchanged",
+	    "ours " + start + ", told " + told);
 }
 
 void testMessages() {

@@ -307,6 +307,11 @@ bool PageCore::isOwnPage(std::string_view url) const {
 	return isServed(url) || isOrigin(url, startOrigin);
 }
 
+bool PageCore::isOwnExactPage(std::string_view url) const {
+	const auto page = [](std::string_view address) { return address.substr(0, address.find('#')); };
+	return isOwnPage(url) && (!startsWith(url, "data:") || page(url) == page(startUrl));
+}
+
 bool PageCore::isOwnMessage(std::string_view source, const PageVisit &visit) const {
 	return isOwnPage(source) || (startsWith(startUrl, "data:") && source == "about:blank" && visit.isStartPage());
 }
