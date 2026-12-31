@@ -391,7 +391,12 @@ wasm_trap_t * wclap_wasmtime::InstanceGroup::wtWasiThreadSpawn(void *context, wa
 		return nullptr;
 	}
 	uint64_t threadArg = group.is64() ? uint64_t(values[0].i64) : uint32_t(values[0].i32);
-	values[0].i32 = group.wasiThreadSpawn(group.wasiThreadSpawnContext, threadArg);
+	try { // nothing may be thrown through Wasmtime, and the system may have no more threads
+		values[0].i32 = group.wasiThreadSpawn(group.wasiThreadSpawnContext, threadArg);
+	} catch (const std::exception &e) {
+		std::cerr << "WCLAP: couldn't start a thread: " << e.what() << std::endl;
+		values[0].i32 = -1;
+	}
 	return nullptr;
 }
 
@@ -482,6 +487,13 @@ void wclap_wasmtime::InstanceImpl::runThread(uint32_t threadId, uint64_t threadA
 	if (item.kind != WASMTIME_EXTERN_FUNC) {
 		wasmtime_extern_delete(&item);
 		return stopWithError("wasi_thread_start isn't a function");
+	}
+
+	const bool matches = group.is64() ? hasWasmtimeFuncType<void, uint32_t, uint64_t>(wtContext, &item.of.func)
+		: hasWasmtimeFuncType<void, uint32_t, uint32_t>(wtContext, &item.of.func);
+	if (!matches) {
+		wasmtime_extern_delete(&item);
+		return stopWithError("wasi_thread_start() function signature mismatch");
 	}
 
 	wasmtime_val_raw_t wasmVals[2] = {};

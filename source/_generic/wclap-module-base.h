@@ -57,8 +57,8 @@ struct WclapModuleBase {
 		std::lock_guard<std::mutex> lock{errorMutex};
 		if (bufferLength > 0) {
 			std::strncpy(buffer, errorMessage.c_str(), bufferLength - 1);
+			buffer[bufferLength - 1] = 0; // guarantee null-termination
 		}
-		buffer[bufferLength - 1] = 0; // guarantee null-termination
 		return true;
 	}
 	

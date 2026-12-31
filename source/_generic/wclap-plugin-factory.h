@@ -40,6 +40,7 @@ struct PluginFactory {
 		}
 		if (!desc) return nullptr;
 		
+		MemoryArenaPtr arena; // before `scoped`, which refers to it until its end
 		auto scoped = module.arenaPool.scoped();
 
 		// In order to get to this point, it must've started with the WCLAP prefix (if defined), so skip it
@@ -48,7 +49,8 @@ struct PluginFactory {
 		auto hostPtr = scoped.copyAcross(module.hostTemplate);
 		auto pluginPtr = module.mainThread->call(ptr[&wclap_plugin_factory::create_plugin], ptr, hostPtr, strPtr);
 		if (!pluginPtr) return nullptr;
-		auto *plugin = new Plugin(module, host, hostPtr, pluginPtr, scoped.commit(), desc);
+		arena = scoped.commit();
+		auto *plugin = new Plugin(module, host, hostPtr, pluginPtr, arena, desc);
 		return &plugin->clapPlugin;
 	}
 
@@ -101,7 +103,12 @@ struct PluginFactory {
 	}
 	static const clap_plugin_t * create_plugin(const clap_plugin_factory *factory, const clap_host *host, const char *plugin_id) {
 		auto &self = *(const PluginFactory *)factory;
-		return self.createPlugin(host, plugin_id);
+		try { // nothing may be thrown into the host
+			return self.createPlugin(host, plugin_id);
+		} catch (const std::exception &e) {
+			std::cerr << "WCLAP: couldn't create a plugin: " << e.what() << std::endl;
+			return nullptr;
+		}
 	}
 };
 

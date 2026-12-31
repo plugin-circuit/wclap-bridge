@@ -267,6 +267,26 @@ void setWasmtimeValTypes(wasm_valtype_vec_t *vec) {
 	setWasmtimeValTypes<index + 1, Args...>(vec);
 }
 
+inline bool sameKinds(const wasm_valtype_vec_t *types, const uint8_t *kinds, size_t count) {
+	if (types->size != count) return false;
+	for (size_t i = 0; i < count; ++i) {
+		if (wasm_valtype_kind(types->data[i]) != kinds[i]) return false;
+	}
+	return true;
+}
+// Whether the function has exactly this signature. Allocates.
+template<typename Return, typename ...Args>
+bool hasWasmtimeFuncType(wasmtime_context_t *context, const wasmtime_func_t *func) {
+	const uint8_t params[] = {wasmValTypeCode<Args>()..., 0}; // never empty
+	uint8_t result = 0;
+	if constexpr (!std::is_void_v<Return>) result = wasmValTypeCode<Return>();
+	auto *type = wasmtime_func_type(context, func);
+	const bool matches = sameKinds(wasm_functype_params(type), params, sizeof...(Args))
+		&& sameKinds(wasm_functype_results(type), &result, std::is_void_v<Return> ? 0 : 1);
+	wasm_functype_delete(type);
+	return matches;
+}
+
 template<typename Return, typename ...Args>
 wasm_functype_t * makeWasmtimeFuncType() {
 	wasm_valtype_vec_t params, results;
@@ -290,6 +310,16 @@ std::tuple<void *, Args...> argsAsTuple(void *context, wasmtime_val_raw_t *wasmA
 //---------- Actual implementations ----------
 
 struct InstanceImpl;
+
+// A function from the module's table whose signature was compared, to be called without looking it up again. Belongs to
+// the instance that made it.
+template<class Return, class ...Args>
+struct CheckedFunction {
+	wasmtime_func_t func{}; // null: not callable
+	explicit operator bool() const {
+		return !wasmtime_funcref_is_null(&func);
+	}
+};
 
 struct InstanceGroup {
 	bool hadInit = false;
@@ -342,13 +372,11 @@ struct InstanceGroup {
 		if (constantErrorMessage) return {constantErrorMessage};
 		
 		if (!wtError) return {};
-		char errorMessage[256] = "";
-
 		wasm_message_t message;
 		wasmtime_error_message(wtError, &message);
-		std::strncpy(errorMessage, message.data, 255);
+		auto errorMessage = nameToStr(&message); // by its size: no terminating zero
 		wasm_byte_vec_delete(&message);
-		return {errorMessage};
+		return {std::move(errorMessage)};
 	}
 
 	std::optional<std::string> wclapDir, presetDir, cacheDir, varDir;
@@ -536,54 +564,85 @@ struct InstanceImpl {
 	// `free()`s WCLAP memory, if the module exports `free` (otherwise it's leaked)
 	bool freeMemory(uint64_t pointer);
 
+	// Whether all of it is in the module's memory. To be asked before a size from the module is allocated.
+	bool isInMemory(uint64_t wasmP, uint64_t size) {
+		uint64_t memorySize;
+		if (group.wtSharedMemory) {
+			memorySize = wasmtime_sharedmemory_data_size(group.wtSharedMemory);
+		} else {
+			std::lock_guard<wclap_bridge::RecursiveSpinMutex> lock(callMutex);
+			memorySize = wasmtime_memory_data_size(wtContext, &wtMemory);
+		}
+		return size <= memorySize && wasmP <= memorySize - size;
+	}
+	// Null if it's larger than the memory
 	uint8_t * wasmMemory(uint64_t wasmP, uint64_t size) {
 		if (group.wtSharedMemory) {
 			auto memorySize = wasmtime_sharedmemory_data_size(group.wtSharedMemory);
+			if (size > memorySize) return nullptr;
 			wasmP = std::min<uint64_t>(wasmP, memorySize - size);
 			return wasmtime_sharedmemory_data(group.wtSharedMemory) + wasmP;
 		} else {
 			std::lock_guard<wclap_bridge::RecursiveSpinMutex> lock(callMutex);
 			auto memorySize = wasmtime_memory_data_size(wtContext, &wtMemory);
+			if (size > memorySize) return nullptr;
 			wasmP = std::min<uint64_t>(wasmP, memorySize - size);
 			return wasmtime_memory_data(wtContext, &wtMemory) + wasmP;
 		}
 	}
 
-	void wtCall(uint64_t fnP, wasmtime_val_raw *argsAndResults, size_t argN) {
+	// Looks a function up and compares its signature. Not on the audio thread: it allocates.
+	template<class Return, class ...Args>
+	CheckedFunction<Return, Args...> checkFunction(uint64_t fnP) {
+		CheckedFunction<Return, Args...> result;
+		std::unique_lock<wclap_bridge::RecursiveSpinMutex> lock(callMutex, std::defer_lock);
+		if (!exclusiveCaller) lock.lock();
+		if (group.hasError()) return result;
+		wasmtime_val_t funcVal;
+		if (!wasmtime_table_get(wtContext, &wtFunctionTable, fnP, &funcVal)) return result;
+		if (funcVal.kind != WASMTIME_FUNCREF || wasmtime_funcref_is_null(&funcVal.of.funcref)) return result;
+		if (hasWasmtimeFuncType<Return, Args...>(wtContext, &funcVal.of.funcref)) result.func = funcVal.of.funcref;
+		return result;
+	}
+	// For any thread: no allocation, and no lock with an exclusive caller. Zero if it isn't callable.
+	template<class Return, class ...Args>
+	Return callChecked(const CheckedFunction<Return, Args...> &function, Args... args) {
+		wasmtime_val_raw wasmVals[sizeof...(Args) + 1] = {argToWasmVal(args)...}; // one more: never empty
+		if (function) wtCall(function.func, wasmVals, sizeof...(Args) + 1);
+		else wasmVals[0].i64 = 0;
+		if constexpr (!std::is_void_v<Return>) return wasmValToArg<Return>(wasmVals[0]);
+	}
+	// The function's signature has to be known to fit
+	void wtCall(const wasmtime_func_t &func, wasmtime_val_raw *argsAndResults, size_t length) {
 		std::unique_lock<wclap_bridge::RecursiveSpinMutex> lock(callMutex, std::defer_lock);
 		if (!exclusiveCaller) lock.lock();
 		if (group.hasError()) {
-			if (argN > 0) argsAndResults[0].i64 = 0; // returns 0
-			return;
-		}
-	
-		wasmtime_val_t funcVal;
-		if (!wasmtime_table_get(wtContext, &wtFunctionTable, fnP, &funcVal)) {
-			group.setError("function pointer doesn't resolve");
-			if (argN > 0) argsAndResults[0].i64 = 0; // returns 0
-			return;
-		}
-		if (funcVal.kind != WASMTIME_FUNCREF) {
-			// Shouldn't ever happen, but who knows
-			group.setError("function pointer doesn't resolve to a function");
-			if (argN > 0) argsAndResults[0].i64 = 0; // returns 0
+			argsAndResults[0].i64 = 0; // returns 0
 			return;
 		}
 
 		setWasmDeadline();
 		wasm_trap_t *trap = nullptr;
-		auto *error = wasmtime_func_call_unchecked(wtContext, &funcVal.of.funcref, argsAndResults, 1, &trap);
+		auto *error = wasmtime_func_call_unchecked(wtContext, &func, argsAndResults, length, &trap);
 		
 		if (error) {
 			group.setError(error);
-			if (argN > 0) argsAndResults[0].i64 = 0; // returns 0
+			argsAndResults[0].i64 = 0; // returns 0
 			return;
 		}
 		if (trap) {
 			group.setError(trap, "WCLAP function call timeout", "WCLAP function call threw (trapped)");
-			if (argN > 0) argsAndResults[0].i64 = 0; // returns 0
+			argsAndResults[0].i64 = 0; // returns 0
 			return;
 		}
+	}
+	template<class Return, class ...Args>
+	Return checkAndCall(uint64_t fnP, Args... args) {
+		std::unique_lock<wclap_bridge::RecursiveSpinMutex> lock(callMutex, std::defer_lock);
+		if (!exclusiveCaller) lock.lock();
+		const auto function = checkFunction<Return, Args...>(fnP);
+		if (!function && !group.hasError()) group.setError("function pointer doesn't resolve to a function of its type");
+		return callChecked<Return, Args...>(function, args...);
 	}
 
 	uint32_t malloc32(uint32_t size) {
@@ -625,35 +684,11 @@ struct InstanceImpl {
 
 	template<class Return, class... Args>
 	Return call(wclap32::Function<Return, Args...> fnPtr, Args... args) {
-		if constexpr (std::is_void_v<Return>) {
-			wasmtime_val_raw wasmVals[sizeof...(args)] = {argToWasmVal(args)...};
-			wtCall(fnPtr.wasmPointer, wasmVals, sizeof...(args));
-			return;
-		} else if constexpr (sizeof...(args) > 0) {
-			wasmtime_val_raw wasmVals[sizeof...(args)] = {argToWasmVal(args)...};
-			wtCall(fnPtr.wasmPointer, wasmVals, sizeof...(args));
-			return wasmValToArg<Return>(wasmVals[0]);
-		} else { // still need one slot for the return value
-			wasmtime_val_raw wasmVals[1];
-			wtCall(fnPtr.wasmPointer, &wasmVals, 1);
-			return wasmValToArg<Return>(wasmVals[0]);
-		}
+		return checkAndCall<Return, Args...>(fnPtr.wasmPointer, args...);
 	}
 	template<class Return, class... Args>
 	Return call(wclap64::Function<Return, Args...> fnPtr, Args... args) {
-		if constexpr (std::is_void_v<Return>) {
-			wasmtime_val_raw wasmVals[sizeof...(args)] = {argToWasmVal(args)...};
-			wtCall(fnPtr.wasmPointer, wasmVals, sizeof...(args));
-			return;
-		} else if constexpr (sizeof...(args) > 0) {
-			wasmtime_val_raw wasmVals[sizeof...(args)] = {argToWasmVal(args)...};
-			wtCall(fnPtr.wasmPointer, wasmVals, sizeof...(args));
-			return wasmValToArg<Return>(wasmVals[0]);
-		} else { // still need one slot for the return value
-			wasmtime_val_raw wasmVals[1];
-			wtCall(fnPtr.wasmPointer, &wasmVals, 1);
-			return wasmValToArg<Return>(wasmVals[0]);
-		}
+		return checkAndCall<Return, Args...>(fnPtr.wasmPointer, args...);
 	}
 
 	template<class Return, class... Args>
@@ -683,11 +718,16 @@ struct InstanceImpl {
 			
 			static wasm_trap_t * unchecked(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *argsResults, size_t argsResultsLength) {
 				auto &wrapped = *(WrappedFn *)env;
-				auto args = argsAsTuple<Args...>(wrapped.context, argsResults, std::index_sequence_for<Args...>{});
-				if constexpr (std::is_void_v<Return>) {
-					std::apply(wrapped.nativeFn, args);
-				} else {
-					argsResults[0] = argToWasmVal(std::apply(wrapped.nativeFn, args));
+				try { // nothing may be thrown through Wasmtime
+					auto args = argsAsTuple<Args...>(wrapped.context, argsResults, std::index_sequence_for<Args...>{});
+					if constexpr (std::is_void_v<Return>) {
+						std::apply(wrapped.nativeFn, args);
+					} else {
+						argsResults[0] = argToWasmVal(std::apply(wrapped.nativeFn, args));
+					}
+				} catch (const std::exception &e) {
+					std::cerr << "WCLAP: a host function failed: " << e.what() << std::endl;
+					if constexpr (!std::is_void_v<Return>) argsResults[0].i64 = 0;
 				}
 				return nullptr;
 			}

@@ -55,16 +55,22 @@ struct Plugin {
 	const clap_host_track_info *hostTrackInfo = nullptr;
 	const clap_host_voice_info *hostVoiceInfo = nullptr;
 		
-	Plugin(WclapModuleBase &module, const clap_host *host, Pointer<wclap_host> hostPtr, Pointer<const wclap_plugin> ptr, MemoryArenaPtr arena, const clap_plugin_descriptor *desc) : module(module), mainThread(module.mainThread.get()), ptr(ptr), arena(std::move(arena)), maybeAudioThread(module.instanceGroup->startInstance()), audioThread(maybeAudioThread ? maybeAudioThread.get() : mainThread), host(host) {
+	// Takes `pluginArena` once nothing can fail any more
+	Plugin(WclapModuleBase &module, const clap_host *host, Pointer<wclap_host> hostPtr, Pointer<const wclap_plugin> ptr, MemoryArenaPtr &pluginArena, const clap_plugin_descriptor *desc) : module(module), mainThread(module.mainThread.get()), ptr(ptr), maybeAudioThread(module.instanceGroup->startInstance()), audioThread(maybeAudioThread ? maybeAudioThread.get() : mainThread), host(host) {
+		inputEvents.reserve(1024); // may throw, so before the list has us
 		// Address using its index in the plugin list (where it's retained)
 		pluginListIndex = module.pluginList.retain(this);
 		module.setPlugin(hostPtr, pluginListIndex);
 		if (maybeAudioThread && module.hasAttachShim) {
-			audioAttached = module.attachAudioInstance(maybeAudioThread.get(), audioAttachment);
+			try {
+				audioAttached = module.attachAudioInstance(maybeAudioThread.get(), audioAttachment);
+			} catch (const std::exception &e) { // the list has us: go on without
+				std::cerr << "WCLAP: no audio thread of its own: " << e.what() << std::endl;
+			}
 		}
 
 		clapPlugin.desc = desc;
-		inputEvents.reserve(1024);
+		arena = std::move(pluginArena);
 	};
 	Plugin(const Plugin& other) = delete;
 	~Plugin() {
@@ -370,6 +376,8 @@ struct Plugin {
 	std::mutex webviewMessageMutex;
 	std::vector<unsigned char> webviewMessageBuffer;
 	bool webviewSend(Pointer<const void> buffer, uint64_t size) {
+		auto *impl = module.instanceGroup->implFor(mainThread);
+		if (!impl || !impl->isInMemory(buffer.wasmPointer, size)) return false;
 		std::unique_lock<std::mutex> lock{webviewMessageMutex};
 		webviewMessageBuffer.resize(size); // main thread, it's fine
 		mainThread->getArray(buffer.cast<unsigned char>(), webviewMessageBuffer.data(), size);
@@ -417,11 +425,54 @@ private:
 		destroyCalled = true;
 		module.pluginList.release(pluginListIndex);
 	}
+	// What the host may call on the audio thread. Looked up and compared on the main thread, and not read from the
+	// module's memory again.
+	template<class Return, class ...Args>
+	struct AudioFunction {
+		wclap_wasmtime::InstanceImpl *impl = nullptr;
+		wclap_wasmtime::CheckedFunction<Return, Args...> function;
+
+		void take(Plugin &plugin, Instance *instance, Pointer<const Function<Return, Args...>> at, const char *name) {
+			impl = plugin.module.instanceGroup->implFor(instance);
+			function = {};
+			if (impl) function = impl->template checkFunction<Return, Args...>(instance->get(at).wasmPointer);
+			if (!function) std::cerr << "WCLAP: no usable " << name << "()" << std::endl;
+		}
+		explicit operator bool() const {
+			return bool(function);
+		}
+		template<class ...CArgs>
+		Return operator()(CArgs... args) const {
+			if (impl) return impl->template callChecked<Return, Args...>(function, args...);
+			if constexpr (!std::is_void_v<Return>) return Return{};
+		}
+	};
+	template<class Return, class ...Args>
+	static AudioFunction<Return, Args...> audioFunctionFor(Function<Return, Args...>);
+#define AUDIO_FUNCTION(name, structure, member) \
+	decltype(audioFunctionFor(std::declval<structure>().member)) name
+	AUDIO_FUNCTION(audioStart, wclap_plugin, start_processing);
+	AUDIO_FUNCTION(audioStop, wclap_plugin, stop_processing);
+	AUDIO_FUNCTION(audioReset, wclap_plugin, reset);
+	AUDIO_FUNCTION(audioProcess, wclap_plugin, process);
+	AUDIO_FUNCTION(mainFlush, wclap_plugin_params, flush);
+	AUDIO_FUNCTION(audioFlush, wclap_plugin_params, flush); // attached and active
+	AUDIO_FUNCTION(tailGet, wclap_plugin_tail, get);
+	AUDIO_FUNCTION(poolExec, wclap_plugin_thread_pool, exec);
+#undef AUDIO_FUNCTION
+
 	std::atomic<bool> active{false}; // set by activate/deactivate (main thread)
 	bool pluginActivate(double sRate, uint32_t minFrames, uint32_t maxFrames) {
 		activeSampleRate = sRate > 0 ? sRate : 48000;
 		if (!maybeAudioThread) concealer.prepare(kConcealChannels, activeSampleRate); // allocates: main thread
 		if (audioAttached && !prepareAudioArena(maxFrames)) return false;
+		if (!audioProcess) { // the first time
+			audioStart.take(*this, audioThread, ptr[&wclap_plugin::start_processing], "start_processing");
+			audioStop.take(*this, audioThread, ptr[&wclap_plugin::stop_processing], "stop_processing");
+			audioReset.take(*this, audioThread, ptr[&wclap_plugin::reset], "reset");
+			audioProcess.take(*this, audioAttached ? audioThread : mainThread, ptr[&wclap_plugin::process], "process");
+			if (!audioProcess) return false;
+		}
 		const bool ok = audioThread->call(ptr[&wclap_plugin::activate], ptr, sRate, minFrames, maxFrames);
 		active.store(ok, std::memory_order_relaxed);
 		return ok;
@@ -431,13 +482,13 @@ private:
 		audioThread->call(ptr[&wclap_plugin::deactivate], ptr);
 	}
 	bool pluginStartProcessing() {
-		return audioThread->call(ptr[&wclap_plugin::start_processing], ptr);
+		return audioStart(ptr);
 	}
 	void pluginStopProcessing() {
-		audioThread->call(ptr[&wclap_plugin::stop_processing], ptr);
+		audioStop(ptr);
 	}
 	void pluginReset() {
-		audioThread->call(ptr[&wclap_plugin::reset], ptr);
+		audioReset(ptr);
 	}
 	// ---- single-threaded WCLAPs: the audio thread never waits for the main thread (realtime-lock.h) ----
 	double activeSampleRate = 48000;
@@ -589,7 +640,7 @@ private:
 
 		// Ready - copy the process structure across and call
 		auto processPtr = scoped.copyAcross(wProcess);
-		auto resultCode = mainThread->call(ptr[&wclap_plugin::process], ptr, processPtr);
+		auto resultCode = audioProcess(ptr, processPtr);
 
 		// Events cleanup
 		hostOutputEvents = nullptr;
@@ -718,7 +769,7 @@ private:
 		}
 		hostOutputEvents = process->out_events;
 
-		auto resultCode = audioThread->call(ptr[&wclap_plugin::process], ptr, processPtr);
+		auto resultCode = audioProcess(ptr, processPtr);
 
 		hostOutputEvents = nullptr;
 		for (uint32_t portIndex = 0; portIndex < wProcess.audio_outputs_count; ++portIndex) {
@@ -863,6 +914,11 @@ private:
 			};
 			return &ext;
 		} else if (!std::strcmp(pluginExtId, CLAP_EXT_PARAMS)) {
+			if (!paramsExt) { // the first time: later, the audio thread may be using them
+				const auto flush = wclapExt.cast<const wclap_plugin_params>()[&wclap_plugin_params::flush];
+				mainFlush.take(*this, mainThread, flush, "params.flush");
+				if (audioAttached) audioFlush.take(*this, audioThread, flush, "params.flush");
+			}
 			paramsExt = wclapExt.cast<const wclap_plugin_params>();
 			static const clap_plugin_params ext{
 				.count=clapPluginMethod<&Plugin::params_count>(),
@@ -916,12 +972,14 @@ private:
 			};
 			return &ext;
 		} else if (!std::strcmp(pluginExtId, CLAP_EXT_TAIL)) {
+			if (!tailExt) tailGet.take(*this, mainThread, wclapExt.cast<const wclap_plugin_tail>()[&wclap_plugin_tail::get], "tail.get");
 			tailExt = wclapExt.cast<const wclap_plugin_tail>();
 			static const clap_plugin_tail ext{
 				.get=clapPluginMethod<&Plugin::tail_get>(),
 			};
 			return &ext;
 		} else if (!std::strcmp(pluginExtId, CLAP_EXT_THREAD_POOL)) {
+			if (!threadPoolExt) poolExec.take(*this, mainThread, wclapExt.cast<const wclap_plugin_thread_pool>()[&wclap_plugin_thread_pool::exec], "thread_pool.exec");
 			threadPoolExt = wclapExt.cast<const wclap_plugin_thread_pool>();
 			static const clap_plugin_thread_pool ext{
 				.exec=clapPluginMethod<&Plugin::threadPool_exec>(),
@@ -1403,7 +1461,7 @@ private:
 		}
 		hostOutputEvents = eventsOut;
 
-		mainThread->call(paramsExt[&wclap_plugin_params::flush], ptr, inEvents, outEvents);
+		mainFlush(ptr, inEvents, outEvents);
 
 		hostOutputEvents = nullptr;
 	}
@@ -1428,7 +1486,7 @@ private:
 			tryCopyInputEvent(scoped, eventsIn->get(eventsIn, i));
 		}
 		hostOutputEvents = eventsOut;
-		audioThread->call(paramsExt[&wclap_plugin_params::flush], ptr, inEvents, outEvents);
+		audioFlush(ptr, inEvents, outEvents);
 		hostOutputEvents = nullptr;
 		eventsInUse.store(false, std::memory_order_release);
 	}
@@ -1534,12 +1592,12 @@ private:
 
 	Pointer<const wclap_plugin_tail> tailExt;
 	uint32_t tail_get() {
-		return mainThread->call(tailExt[&wclap_plugin_tail::get], ptr);
+		return tailGet(ptr);
 	}
 
 	Pointer<const wclap_plugin_thread_pool> threadPoolExt;
 	void threadPool_exec(uint32_t task_index) {
-		return mainThread->call(threadPoolExt[&wclap_plugin_thread_pool::exec], ptr, task_index);
+		return poolExec(ptr, task_index);
 	}
 
 	Pointer<const wclap_plugin_timer_support> timerSupportExt;

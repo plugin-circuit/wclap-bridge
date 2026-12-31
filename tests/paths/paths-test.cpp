@@ -5,6 +5,8 @@
 #include "find-wclaps.h"
 #include "wclap-bridge.h"
 
+#include <clap/clap.h>
+#include <clap/ext/draft/webview.h>
 #include <wasm.h>
 #include <wasmtime.h>
 
@@ -15,6 +17,9 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <new>
+#include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -74,6 +79,231 @@ static const char *const wat = R"((module
 	(func $factory (param i32) (result i32) (i32.const 0))
 ))";
 
+// A threaded WCLAP. Its plugin's on_main_thread() starts a thread, sends two messages, and the second one says how the
+// thread and the first one went.
+static const char *const threadsWat = R"((module
+	(import "env" "memory" (memory 16 32 shared))
+	(import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+	(export "memory" (memory 0))
+	(global (export "clap_entry") i32 (i32.const 16))
+	(data (i32.const 16) "\01\00\00\00\02\00\00\00\00\00\00\00\01\00\00\00\02\00\00\00\03\00\00\00")
+	(data (i32.const 64) "\04\00\00\00\05\00\00\00\06\00\00\00") ;; factory
+	(data (i32.const 128) "\01\00\00\00\02\00\00\00\00\00\00\00\00\01\00\00\00\01\00\00") ;; descriptor: version, ID, name
+	(data (i32.const 172) "\f0\01\00\00") ;; its features: an empty list
+	(data (i32.const 256) "threads")
+	(data (i32.const 288) "clap.webview/3")
+	(data (i32.const 320) "\80\00\00\00\00\00\00\00\07\00\00\00\08\00\00\00") ;; plugin: descriptor, data, init, destroy
+	(data (i32.const 360) "\09\00\00\00\0a\00\00\00") ;; get_extension, on_main_thread
+	(table (export "__indirect_function_table") 11 funcref)
+	(elem (i32.const 1) $init $deinit $factory $count $descriptor $create $start $destroy $extension $main)
+	(type $get (func (param i32 i32) (result i32)))
+	(type $send (func (param i32 i32 i32) (result i32)))
+	(global $heap (mut i32) (i32.const 4096))
+	(func (export "malloc") (param $size i32) (result i32)
+		(global.get $heap)
+		(global.set $heap (i32.and (i32.add (i32.add (global.get $heap) (local.get $size)) (i32.const 15)) (i32.const -16))))
+	(func (export "wasi_thread_start") (param i32 i32))
+	(func $init (param i32) (result i32) (i32.const 1))
+	(func $deinit)
+	(func $factory (param i32) (result i32) (i32.const 64))
+	(func $count (param i32) (result i32) (i32.const 1))
+	(func $descriptor (param i32 i32) (result i32) (i32.const 128))
+	(func $create (param i32 i32 i32) (result i32)
+		(i32.store (i32.const 480) (local.get 1))
+		(i32.const 320))
+	(func $start (param i32) (result i32) (i32.const 1))
+	(func $destroy (param i32))
+	(func $extension (param i32 i32) (result i32) (i32.const 0))
+	(func $main (param i32) (local $host i32) (local $send i32)
+		(local.set $host (i32.load (i32.const 480)))
+		(local.set $send (i32.load (call_indirect (type $get)
+			(local.get $host) (i32.const 288) (i32.load offset=32 (local.get $host)))))
+		(i32.store (i32.const 512) (call $spawn (i32.const 0)))
+		(i32.store (i32.const 516) (call_indirect (type $send)
+			(local.get $host) (i32.const 0) (i32.const -1) (local.get $send)))
+		(drop (call_indirect (type $send) (local.get $host) (i32.const 512) (i32.const 8) (local.get $send))))
+))";
+
+// Counts this thread's allocations down
+static thread_local int allocationsLeft = -1;
+void *operator new(std::size_t size) {
+	const bool fails = allocationsLeft >= 0 && allocationsLeft-- == 0;
+	auto *made = fails ? nullptr : std::malloc(size ? size : 1);
+	if (!made) throw std::bad_alloc();
+	return made;
+}
+void operator delete(void *made) noexcept { std::free(made); }
+void operator delete(void *made, std::size_t) noexcept { std::free(made); }
+
+static void writeModule(const fs::path &file, const char *text) {
+	wasm_byte_vec_t wasm;
+	if (auto *error = wasmtime_wat2wasm(text, std::strlen(text), &wasm)) {
+		wasm_name_t message;
+		wasmtime_error_message(error, &message);
+		return check(false, "test module: " + std::string{message.data, message.size});
+	}
+	write(file, {wasm.data, wasm.size});
+	wasm_byte_vec_delete(&wasm);
+}
+
+// Plugins, their threads and messages under different conditions
+static void testConditions(const fs::path &bundle) {
+	fs::create_directories(bundle);
+	writeModule(bundle / "module.wasm", threadsWat);
+
+	static std::vector<int32_t> message;
+	static const clap_host_webview webview{[](const clap_host *, const void *data, uint32_t size) {
+		message.resize(size / 4);
+		std::memcpy(message.data(), data, message.size() * 4);
+		return true;
+	}};
+	const clap_host host{CLAP_VERSION, nullptr, "test", "", "", "",
+		[](const clap_host *, const char *id) -> const void * { return std::strcmp(id, CLAP_EXT_WEBVIEW) ? nullptr : &webview; },
+		[](const clap_host *) {}, [](const clap_host *) {}, [](const clap_host *) {}};
+
+	int notCreated = 0, notStarted = 0, started = 0, sent = 0;
+	bool isDone = false;
+	for (int inCreate = 1; inCreate >= 0; --inCreate) {
+		isDone = false;
+		for (int n = 0; n < 3000 && !isDone; ++n) {
+			auto *wclap = wclap_open(utf8(bundle).c_str());
+			auto *factory = wclap ? static_cast<const clap_plugin_factory *>(wclap_get_factory(wclap, CLAP_PLUGIN_FACTORY_ID)) : nullptr;
+			if (!factory || factory->get_plugin_count(factory) != 1) {
+				char error[256] = "";
+				if (wclap) wclap_get_error(wclap, error, sizeof(error));
+				check(false, std::string{"the threaded test module opens: "} + error);
+				return;
+			}
+			const auto *id = factory->get_plugin_descriptor(factory, 0)->id;
+			allocationsLeft = inCreate ? n : -1;
+			auto *plugin = factory->create_plugin(factory, &host, id);
+			if (inCreate) isDone = allocationsLeft >= 0;
+			allocationsLeft = -1;
+			if (!plugin) ++notCreated;
+			else {
+				if (plugin->init(plugin) && !inCreate) {
+					message.assign(2, 0);
+					message.clear();
+					allocationsLeft = n;
+					plugin->on_main_thread(plugin);
+					isDone = allocationsLeft >= 0;
+					allocationsLeft = -1;
+					if (message.size() == 2) {
+						++(message[0] < 0 ? notStarted : started);
+						sent += message[1];
+					}
+				}
+				plugin->destroy(plugin);
+			}
+			wclap_close(wclap);
+		}
+		check(isDone, inCreate ? "plugin creation: every step" : "thread start: every step");
+	}
+	check(notCreated > 0, "plugin creation: both results (" + std::to_string(notCreated) + ")");
+	check(notStarted > 0 && started > 0, "thread start: both results (" + std::to_string(notStarted) + ")");
+	check(!sent, "messages: as many as expected");
+}
+
+static std::string changed(const char *text, const std::string &from, const std::string &to) {
+	std::string result = text;
+	const auto at = result.find(from);
+	if (at == std::string::npos) check(false, "test module: no " + from);
+	else result.replace(at, from.size(), to);
+	return result;
+}
+
+// The texts of wclap_get_error()
+static void testErrors(const fs::path &bundle) {
+	fs::create_directories(bundle);
+	const std::string init = "(func $init (param i32) (result i32) (i32.const 1))";
+	const std::string entry = "\\00\\00\\00\\00\\01\\00\\00\\00\\02\\00\\00\\00\\03\\00\\00\\00";
+	struct Case {
+		const char *name;
+		std::string module, error;
+	};
+	for (const auto &[name, module, error] : std::vector<Case>{
+			{"error text 1", changed(threadsWat, init, "(func $init (param i32) (result i32) (i32.const 0))"), "init() returned false"},
+			{"error text 2", changed(threadsWat, init, "(func $init (param i32) (result i32 i32 i32) (i32.const 1) (i32.const 1) (i32.const 1))"), "init() returned false"},
+			{"error text 3", changed(threadsWat, init, "(func $init (param i64) (result i32) (i32.const 1))"), "init() returned false"},
+			{"error text 4", changed(threadsWat, entry, "\\00\\00\\00\\00\\00\\00\\00\\00\\02\\00\\00\\00\\03\\00\\00\\00"), "init() returned false"},
+			{"error text 5", changed(threadsWat, "(export \"memory\"", "(import \"env\" \"something\" (func))\n(export \"memory\""), "something"}}) {
+		writeModule(bundle / "module.wasm", module.c_str());
+		auto *wclap = wclap_open(utf8(bundle).c_str());
+		if (!wclap) {
+			check(false, std::string{name} + ": available");
+			continue;
+		}
+		char text[1024] = "before";
+		check(wclap_get_error(wclap, text + 3, 0) && !std::strcmp(text, "before"), std::string{name} + ": with and without room");
+		check(wclap_get_error(wclap, text, sizeof(text)) && std::strstr(text, error.c_str()), std::string{name} + ": " + text);
+		wclap_close(wclap);
+	}
+}
+
+static const clap_host quietHost{CLAP_VERSION, nullptr, "test", "", "", "", [](const clap_host *, const char *) -> const void * { return nullptr; },
+	[](const clap_host *) {}, [](const clap_host *) {}, [](const clap_host *) {}};
+static const clap_plugin *firstPlugin(void *wclap) {
+	auto *factory = wclap ? static_cast<const clap_plugin_factory *>(wclap_get_factory(wclap, CLAP_PLUGIN_FACTORY_ID)) : nullptr;
+	if (!factory || factory->get_plugin_count(factory) != 1) return nullptr;
+	return factory->create_plugin(factory, &quietHost, factory->get_plugin_descriptor(factory, 0)->id);
+}
+
+// Activation and processing
+static void testProcess(const fs::path &bundle) {
+	fs::create_directories(bundle);
+	const std::string table = "11 funcref)", last = "$extension $main)", main = "(func $main (param i32)";
+	const std::string rest = "(data (i32.const 336) \"\\0b\\00\\00\\00\\0c\\00\\00\\00\\0d\\00\\00\\00\\0c\\00\\00\\00\\0c\\00\\00\\00\\0e\\00\\00\\00\")\n"
+		"(func $activate (param i32 f64 i32 i32) (result i32) (i32.const 1)) (func $nothing (param i32))\n"
+		"(func $startProcessing (param i32) (result i32) (i32.const 1))\n";
+	for (const bool fits : {true, false}) {
+		auto module = changed(threadsWat, table, "15 funcref)");
+		module = changed(module.c_str(), last, "$extension $main $activate $nothing $startProcessing $process)");
+		module = changed(module.c_str(), main, rest + (fits ? "(func $process (param i32 i32) (result i32) (i32.const 3))\n"
+			: "(func $process (param i32) (result i32) (i32.const 3))\n") + main);
+		writeModule(bundle / "module.wasm", module.c_str());
+		auto *wclap = wclap_open(utf8(bundle).c_str());
+		auto *plugin = firstPlugin(wclap);
+		const std::string name = fits ? "process 1: " : "process 2: ";
+		if (!plugin || !plugin->init(plugin)) check(false, name + "the plugin starts");
+		else {
+			const bool isActive = plugin->activate(plugin, 48000, 1, 64);
+			check(isActive == fits, name + "activation");
+			if (isActive) {
+				const bool didStart = plugin->start_processing(plugin);
+				const clap_input_events in{nullptr, [](const clap_input_events *) { return uint32_t(0); },
+					[](const clap_input_events *, uint32_t) -> const clap_event_header * { return nullptr; }};
+				const clap_output_events out{nullptr, [](const clap_output_events *, const clap_event_header *) { return false; }};
+				clap_process process{};
+				process.frames_count = 64;
+				process.in_events = &in;
+				process.out_events = &out;
+				check(didStart && plugin->process(plugin, &process) == 3, name + "it runs");
+				plugin->reset(plugin);
+				plugin->stop_processing(plugin);
+				plugin->deactivate(plugin);
+			}
+		}
+		if (plugin) plugin->destroy(plugin);
+		if (wclap) wclap_close(wclap);
+	}
+}
+
+// The error text of a thread
+static void testThreadStart(const fs::path &bundle) {
+	fs::create_directories(bundle);
+	writeModule(bundle / "module.wasm", changed(threadsWat, "(export \"wasi_thread_start\") (param i32 i32)", "(export \"wasi_thread_start\") (param i64 f64)").c_str());
+	auto *wclap = wclap_open(utf8(bundle).c_str());
+	auto *plugin = firstPlugin(wclap);
+	if (!plugin) return check(false, "threads: the plugin is created");
+	plugin->init(plugin);
+	plugin->on_main_thread(plugin);
+	char text[256] = "";
+	for (int i = 0; i < 500 && !wclap_get_error(wclap, text, sizeof(text)); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	check(std::strstr(text, "wasi_thread_start"), std::string{"thread text: "} + text);
+	plugin->destroy(plugin);
+	wclap_close(wclap);
+}
+
 static void lock(const fs::path &folder, bool isLocked) {
 #ifdef _WIN32
 	const auto rule = isLocked ? L"\" /deny *S-1-1-0:(RD)" : L"\" /remove:d *S-1-1-0"; // everyone
@@ -87,14 +317,7 @@ static void run(const fs::path &home) {
 	const auto bundle = home / "WCLAP" / "test.wclap", data = home / "data", compiled = home / "compiled";
 	for (auto &folder : {bundle, data / "presets", data / "cache", data / "var", compiled}) fs::create_directories(folder);
 
-	wasm_byte_vec_t wasm;
-	if (auto *error = wasmtime_wat2wasm(wat, std::strlen(wat), &wasm)) {
-		wasm_name_t message;
-		wasmtime_error_message(error, &message);
-		return check(false, "test module: " + std::string{message.data, message.size});
-	}
-	write(bundle / "module.wasm", {wasm.data, wasm.size});
-	wasm_byte_vec_delete(&wasm);
+	writeModule(bundle / "module.wasm", wat);
 	const auto file = fs::u8path(name);
 	write(bundle / file, "copied");
 
@@ -152,6 +375,10 @@ static void run(const fs::path &home) {
 	size_t files = 0;
 	for (auto &entry : fs::recursive_directory_iterator(compiled)) files += entry.is_regular_file();
 	check(files > 0, "compiled code is kept in the folder of the cache's settings (" + std::to_string(files) + " files)");
+	testErrors(home / "errors.wclap");
+	testProcess(home / "process.wclap");
+	testThreadStart(home / "start.wclap");
+	testConditions(home / "threads.wclap");
 	wclap_global_deinit();
 }
 
