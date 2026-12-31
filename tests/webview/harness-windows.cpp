@@ -62,6 +62,29 @@ void input(PageView &) {}
 bool canInput() { return false; } // Windows' own list of what was pressed can't be made up
 bool finishesWithoutView() { return false; }
 bool noticesWithoutWindow() { return false; }
+// Not without being asked, as with the keys below
+bool canShowBoxes() { return GetEnvironmentVariableW(L"WEBVIEW_TEST_REAL_KEYS", nullptr, 0) > 0; }
+std::string closeBox(const std::string &title) {
+	for (int i = 0; i < 100; ++i, pump(50)) {
+		const HWND box = FindWindowW(L"#32770", wide(title).c_str());
+		DWORD process = 0;
+		if (!box || !GetWindowThreadProcessId(box, &process) || process != GetCurrentProcessId()) continue;
+		std::string text;
+		const auto add = [](HWND child, LPARAM all) -> BOOL {
+			wchar_t name[16] = {}, words[1024] = {};
+			GetClassNameW(child, name, 16);
+			if (lstrcmpiW(name, L"Static") == 0 &&
+			    SendMessageW(child, WM_GETTEXT, 1024, reinterpret_cast<LPARAM>(words)))
+				*reinterpret_cast<std::string *>(all) += narrow(words);
+			return TRUE;
+		};
+		EnumChildWindows(box, add, reinterpret_cast<LPARAM>(&text));
+		PostMessageW(box, WM_CLOSE, 0, 0);
+		for (int j = 0; j < 40 && IsWindow(box); ++j) pump(50);
+		return IsWindow(box) ? "still open: " + text : text;
+	}
+	return "none";
+}
 bool holdKey(PageView &) { return false; }
 bool kill(PageView &) { return false; }
 bool tellsFrames() { return true; }

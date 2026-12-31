@@ -1668,6 +1668,23 @@ void testDialogs(bool canReplaceFileDialog) {
 		    "a file nobody clicked for: said once", asked.empty() ? "" : asked[0]);
 		check(waitFor([&] { return asked.size() == 2; }, 8000) && asked[1].find("from Test Synth") != std::string::npos,
 		    "and the others a little later", asked.empty() ? "" : asked.back());
+		if (harness::canShowBoxes()) { // the last one's view closes before its message is due
+			made.options.dialogs.notice = {};
+			made.open();
+			made.view->attach(parent);
+			made.view->setVisible(true);
+			asked.clear();
+			harness::run(*made.view, save);
+			check(waitFor([&] { return asked.size() == 1; }, 5000), "a message in the window");
+			harness::run(*made.view, save);
+			harness::pump(1500);
+			const auto before = std::chrono::steady_clock::now();
+			made.view.reset();
+			const auto took = std::chrono::duration<double>(std::chrono::steady_clock::now() - before).count();
+			const auto text = harness::closeBox("Test Synth");
+			check(text.find("\"my file.bin\"") == 0, "and the system's without it", text);
+			check(took < 2, "which the view doesn't wait for", std::to_string(took) + " s");
+		} else skip("the system's own message box: it would be seen");
 		Page flood; // and asks for many
 		flood.options.dialogs = dialogs;
 		flood.open();

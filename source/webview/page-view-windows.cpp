@@ -132,9 +132,8 @@ public:
 
 	~WindowsPageView() override {
 		core->closed = true;
-		// Only the host can tell the user now: a message box would keep it from going on
 		requests.cancelAll([this](const std::string &name, int more, bool cancelled) {
-			core->notice(core->notAskedToSave(name, more, cancelled));
+			notice(*core, core->notAskedToSave(name, more, cancelled));
 		});
 		questions.clear(); // refused as they go, while there is still COM
 		if (controller) controller->Close();
@@ -646,6 +645,41 @@ private:
 			const bool ok = MessageBoxW(parent, wide(text).c_str(), title.c_str(), buttons) == IDOK;
 			finish(ok ? Answer{""} : Answer{});
 		});
+	}
+
+	// When the view is gone. The message box runs on a thread of its own, so the host needn't wait for it, and belongs
+	// to no window, so it keeps none from being used. The host may unload us meanwhile: our code stays until the box is
+	// closed. If the host's program ends first, the box goes with it.
+	static void notice(const PageCore &page, const std::string &text) {
+		if (page.notice(text)) return;
+		struct Box {
+			std::wstring title, text;
+			HMODULE self = nullptr;
+		};
+		const auto &options = page.options;
+		auto box = std::make_unique<Box>();
+		box->title = wide(options.pluginName.empty() ? options.pluginId : options.pluginName);
+		box->text = wide(text);
+		if (!GetModuleHandleExW(
+		        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&__ImageBase), &box->self))
+			return;
+		const auto show = [](void *given) -> DWORD {
+			HMODULE self = nullptr;
+			{ // all of it goes before the module may
+				const std::unique_ptr<Box> own{static_cast<Box *>(given)};
+				self = own->self;
+				MessageBoxW(nullptr, own->text.c_str(), own->title.c_str(), MB_OK | MB_ICONWARNING);
+			}
+			FreeLibraryAndExitThread(self, 0);
+		};
+		const HANDLE thread =
+		    CreateThread(nullptr, 0, static_cast<LPTHREAD_START_ROUTINE>(show), box.get(), 0, nullptr);
+		if (!thread) {
+			FreeLibrary(box->self);
+			return;
+		}
+		box.release(); // the thread's
+		CloseHandle(thread);
 	}
 
 	// Windows has no dialog with a text field: a template for one, in the layout DialogBoxIndirectParam documents

@@ -58,6 +58,8 @@ void input(PageView &view) {
 bool canInput() { return true; }
 bool finishesWithoutView() { return true; }
 bool noticesWithoutWindow() { return false; }
+bool canShowBoxes() { return false; }
+std::string closeBox(const std::string &) { return ""; }
 bool holdKey(PageView &view) {
 	auto *widget = GTK_WIDGET(web(view));
 	auto *gdk = gtk_widget_get_window(widget);
