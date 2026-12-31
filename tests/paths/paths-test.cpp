@@ -3,6 +3,7 @@
 
 #include "bundle-file.h"
 #include "find-wclaps.h"
+#include "plugin-lookup.h"
 #include "wclap-bridge.h"
 
 #include <clap/clap.h>
@@ -11,6 +12,7 @@
 #include <wasmtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -313,6 +315,267 @@ static void lock(const fs::path &folder, bool isLocked) {
 #endif
 }
 
+// A plugin with clap.params, clap.state and clap.webview
+static void testValues(const fs::path &bundle) {
+	fs::create_directories(bundle);
+	auto module = changed(threadsWat, "11 funcref)", "21 funcref)");
+	module = changed(module.c_str(), "$extension $main)",
+		"$extension $main $count $info $value $text $parse $flush $save $load $uri $resource)");
+	module = changed(module.c_str(), "(func $extension (param i32 i32) (result i32) (i32.const 0))", R"(
+	(data (i32.const 600) "\0b\00\00\00\0c\00\00\00\0d\00\00\00\0e\00\00\00\0f\00\00\00\10\00\00\00")
+	(data (i32.const 640) "\11\00\00\00\12\00\00\00")
+	(data (i32.const 660) "\13\00\00\00\14\00\00\00\00\00\00\00")
+	(data (i32.const 700) "file:///x\00")
+	(type $write (func (param i32 i32 i64) (result i64)))
+	(global $uris (mut i32) (i32.const 0))
+	(func $extension (param i32 i32) (result i32) (local $letter i32)
+		(local.set $letter (i32.load8_u offset=5 (local.get 1)))
+		(if (i32.eq (local.get $letter) (i32.const 112)) (then (return (i32.const 600))))
+		(if (i32.eq (local.get $letter) (i32.const 115)) (then (return (i32.const 640))))
+		(if (i32.eq (local.get $letter) (i32.const 119)) (then (return (i32.const 660))))
+		(i32.const 0))
+	(func $info (param i32 i32 i32) (result i32)
+		(memory.fill (i32.add (local.get 2) (i32.const 12)) (i32.const 120) (i32.const 1280)) (i32.const 1))
+	(func $value (param i32 i32 i32) (result i32) (i32.const 0))
+	(func $text (param i32 i32 f64 i32 i32) (result i32)
+		(memory.fill (local.get 3) (i32.const 120) (local.get 4)) (i32.const 1))
+	(func $parse (param i32 i32 i32 i32) (result i32) (i32.const 0))
+	(func $flush (param i32 i32 i32))
+	;; 4 bytes, and then two sizes that aren't there
+	(func $save (param i32 i32) (result i32)
+		(i32.store (i32.const 800) (i32.wrap_i64 (call_indirect (type $write)
+			(local.get 1) (i32.const 700) (i64.const 4) (i32.load offset=4 (local.get 1)))))
+		(i32.store (i32.const 804) (i32.wrap_i64 (call_indirect (type $write)
+			(local.get 1) (i32.const 700) (i64.const 0x100000000) (i32.load offset=4 (local.get 1)))))
+		(i32.store (i32.const 808) (i32.wrap_i64 (call_indirect (type $write)
+			(local.get 1) (i32.const 700) (i64.const -1) (i32.load offset=4 (local.get 1)))))
+		(drop (call_indirect (type $write)
+			(local.get 1) (i32.const 800) (i64.const 12) (i32.load offset=4 (local.get 1))))
+		(i32.const 1))
+	(func $load (param i32 i32) (result i32) (i32.const 1))
+	;; three lengths, one after the other
+	(func $uri (param i32 i32 i32) (result i32)
+		(memory.copy (local.get 1) (i32.const 700) (i32.const 10))
+		(global.set $uris (i32.add (global.get $uris) (i32.const 1)))
+		(if (i32.eq (global.get $uris) (i32.const 1)) (then (return (i32.const 10))))
+		(if (i32.eq (global.get $uris) (i32.const 2)) (then (return (i32.const 3))))
+		(i32.const 0x7fffffff))
+	(func $resource (param i32 i32 i32 i32 i32) (result i32) (i32.const 0)))");
+	writeModule(bundle / "module.wasm", module.c_str());
+	auto *wclap = wclap_open(utf8(bundle).c_str());
+	auto *plugin = firstPlugin(wclap);
+	if (!plugin || !plugin->init(plugin)) return check(false, "values: the plugin starts");
+	const auto *params = static_cast<const clap_plugin_params *>(plugin->get_extension(plugin, CLAP_EXT_PARAMS));
+	const auto *state = static_cast<const clap_plugin_state *>(plugin->get_extension(plugin, CLAP_EXT_STATE));
+	const auto *webview = static_cast<const clap_plugin_webview *>(plugin->get_extension(plugin, CLAP_EXT_WEBVIEW));
+	const auto *gui = static_cast<const clap_plugin_gui *>(plugin->get_extension(plugin, CLAP_EXT_GUI));
+	if (!params || !state || !webview || !gui) return check(false, "values: the extensions are there");
+
+	const auto length = [](const char *text, size_t size) { return size_t(std::find(text, text + size, 0) - text); };
+	static clap_param_info info;
+	check(params->get_info(plugin, 0, &info) && length(info.name, CLAP_NAME_SIZE) == CLAP_NAME_SIZE - 1 &&
+		length(info.module, CLAP_PATH_SIZE) == CLAP_PATH_SIZE - 1, "values: names");
+	char text[9] = "--------";
+	check(params->value_to_text(plugin, 0, 1, text, 8) && !std::strcmp(text, "xxxxxxx"), "values: text");
+	text[0] = '-';
+	check(params->value_to_text(plugin, 0, 1, text, 0) && text[0] == '-', "values: text without room");
+
+	std::vector<unsigned char> saved;
+	const clap_ostream stream{&saved, [](const clap_ostream *s, const void *data, uint64_t size) {
+		auto *bytes = static_cast<const unsigned char *>(data);
+		static_cast<std::vector<unsigned char> *>(s->ctx)->insert(static_cast<std::vector<unsigned char> *>(s->ctx)->end(), bytes, bytes + size);
+		return int64_t(size);
+	}};
+	check(state->save(plugin, &stream) && saved.size() == 16, "values: state (" + std::to_string(saved.size()) + ")");
+	int32_t sizes[3] = {};
+	if (saved.size() == 16) std::memcpy(sizes, saved.data() + 4, 12);
+	check(sizes[0] == 4 && sizes[1] == -1 && sizes[2] == -1, "values: sizes");
+
+	char uri[64] = "";
+	check(webview->get_uri(plugin, uri, sizeof(uri)) == 3 && !std::strcmp(uri, "/x"), std::string{"values: address "} + uri);
+	check(webview->get_uri(plugin, uri, sizeof(uri)) > 0 && length(uri, sizeof(uri)) < sizeof(uri), "values: another");
+	const char *api = nullptr;
+	bool isFloating = false;
+	check(gui->get_preferred_api(plugin, &api, &isFloating) && !gui->create(plugin, api, false), "values: start page");
+	plugin->destroy(plugin);
+	wclap_close(wclap);
+}
+
+// A plugin whose thread talks to the host for a while
+static void testDestroy(const fs::path &bundle) {
+	fs::create_directories(bundle);
+	auto module = changed(threadsWat, "(func (export \"wasi_thread_start\") (param i32 i32))", R"(
+	(type $ask (func (param i32)))
+	(func (export "wasi_thread_start") (param i32 i32) (local $i i32) (local $host i32)
+		(local.set $host (i32.load (i32.const 480)))
+		(loop $again
+			(call_indirect (type $ask) (local.get $host) (i32.load offset=44 (local.get $host)))
+			(local.set $i (i32.add (local.get $i) (i32.const 1)))
+			(br_if $again (i32.lt_u (local.get $i) (i32.const 3000))))))");
+	writeModule(bundle / "module.wasm", module.c_str());
+	static std::atomic<int> calls, inside;
+	const clap_host host{CLAP_VERSION, nullptr, "test", "", "", "", [](const clap_host *, const char *) -> const void * { return nullptr; },
+		[](const clap_host *) {}, [](const clap_host *) {}, [](const clap_host *) {
+			++inside;
+			std::this_thread::sleep_for(std::chrono::microseconds(calls++ % 8 ? 20 : 2000));
+			--inside;
+		}};
+	int talked = 0, left = 0, late = 0;
+	for (int i = 0; i < 20; ++i) {
+		auto *wclap = wclap_open(utf8(bundle).c_str());
+		auto *factory = wclap ? static_cast<const clap_plugin_factory *>(wclap_get_factory(wclap, CLAP_PLUGIN_FACTORY_ID)) : nullptr;
+		if (!factory || factory->get_plugin_count(factory) != 1) return check(false, "destroy: the module opens");
+		auto *plugin = factory->create_plugin(factory, &host, factory->get_plugin_descriptor(factory, 0)->id);
+		if (!plugin || !plugin->init(plugin)) return check(false, "destroy: the plugin starts");
+		calls = 0;
+		plugin->on_main_thread(plugin);
+		for (int j = 0; j < 2000 && calls < 9 + i; ++j) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		talked += calls > 0;
+		plugin->destroy(plugin);
+		left += inside;
+		const int before = calls;
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		late += calls - before;
+		wclap_close(wclap);
+	}
+	check(talked == 20 && !left && !late, "destroy: " + std::to_string(talked) + ", " + std::to_string(left) + ", " + std::to_string(late));
+}
+
+// A plugin with an audio thread of its own, and its functions there while the host asks for extensions
+static void testExtensions(const fs::path &bundle) {
+	fs::create_directories(bundle);
+	auto module = changed(threadsWat, "11 funcref)", "20 funcref)");
+	module = changed(module.c_str(), "$extension $main)",
+		"$extension $main $activate $nothing $startProcessing $process $flush $tail $exec $setActive $can)");
+	module = changed(module.c_str(), "(func $extension (param i32 i32) (result i32) (i32.const 0))", R"(
+	(data (i32.const 336) "\0b\00\00\00\0c\00\00\00\0d\00\00\00\0c\00\00\00\0c\00\00\00\0e\00\00\00")
+	(data (i32.const 620) "\0f\00\00\00") ;; of clap.params at 600: flush
+	(data (i32.const 640) "\10\00\00\00") ;; clap.tail, and clap.latency
+	(data (i32.const 648) "\11\00\00\00") ;; clap.thread-pool
+	(data (i32.const 656) "\13\00\00\00\12\00\00\00") ;; clap.audio-ports-activation
+	(data (i32.const 720) "\28\00\00\00\07\00\00\00") ;; a note: its size and time, all else 0
+	(func (export "wclap_thread_abi_version") (result i32) (i32.const 1))
+	(func (export "wclap_thread_prepare") (param i32) (result i32) (drop (call $spawn (i32.const 1))) (i32.const 1))
+	(func (export "wclap_thread_attach") (param i32))
+	(func (export "wclap_thread_join") (param i32) (result i32) (i32.const 0))
+	(func $activate (param i32 f64 i32 i32) (result i32) (i32.const 1))
+	(func $nothing (param i32))
+	(func $startProcessing (param i32) (result i32) (i32.const 1))
+	(func $process (param i32 i32) (result i32) (i32.const 3))
+	(func $flush (param i32 i32 i32)
+		(drop (call_indirect (type $get) (local.get 2) (i32.const 720) (i32.load offset=4 (local.get 2)))))
+	(func $tail (param i32) (result i32) (i32.const 77))
+	(func $exec (param i32 i32))
+	(func $setActive (param i32 i32 i32 i32 i32) (result i32) (i32.eq (local.get 4) (i32.const 32)))
+	(func $can (param i32) (result i32) (i32.const 1))
+	(func $extension (param i32 i32) (result i32) (local $letter i32)
+		(local.set $letter (i32.load8_u offset=5 (local.get 1)))
+		(if (i32.eq (local.get $letter) (i32.const 112)) (then (return (i32.const 600))))
+		(if (i32.eq (local.get $letter) (i32.const 108)) (then (return (i32.const 640))))
+		(if (i32.eq (local.get $letter) (i32.const 116)) (then
+			(return (select (i32.const 640) (i32.const 648) (i32.eq (i32.load8_u offset=6 (local.get 1)) (i32.const 97))))))
+		(if (i32.and (i32.eq (local.get $letter) (i32.const 97)) (i32.eq (i32.load8_u offset=16 (local.get 1)) (i32.const 45)))
+			(then (return (i32.const 656))))
+		(i32.const 0)))");
+	writeModule(bundle / "module.wasm", module.c_str());
+	auto *wclap = wclap_open(utf8(bundle).c_str());
+	auto *plugin = firstPlugin(wclap);
+	if (!plugin || !plugin->init(plugin)) return check(false, "extensions: the plugin starts");
+	const auto *params = static_cast<const clap_plugin_params *>(plugin->get_extension(plugin, CLAP_EXT_PARAMS));
+	const auto *tail = static_cast<const clap_plugin_tail *>(plugin->get_extension(plugin, CLAP_EXT_TAIL));
+	const auto *pool = static_cast<const clap_plugin_thread_pool *>(plugin->get_extension(plugin, CLAP_EXT_THREAD_POOL));
+	const auto *ports = static_cast<const clap_plugin_audio_ports_activation *>(plugin->get_extension(plugin, CLAP_EXT_AUDIO_PORTS_ACTIVATION));
+	if (!params || !tail || !pool || !ports) return check(false, "extensions: all are there");
+
+	int notes = 0;
+	const clap_input_events in{nullptr, [](const clap_input_events *) { return uint32_t(0); },
+		[](const clap_input_events *, uint32_t) -> const clap_event_header * { return nullptr; }};
+	const clap_output_events out{&notes, [](const clap_output_events *list, const clap_event_header *event) {
+		if (event->type == CLAP_EVENT_NOTE_ON && event->size == sizeof(clap_event_note) && event->time == 7) ++*static_cast<int *>(list->ctx);
+		return true;
+	}};
+	params->flush(plugin, &in, &out);
+	check(notes == 1, "extensions: flush before activation");
+	for (int round = 1; round <= 2; ++round) {
+		notes = 0;
+		if (!plugin->activate(plugin, 48000, 1, 64)) return check(false, "extensions: activation");
+		constexpr int blocks = 2000;
+		std::atomic<bool> isDone{false};
+		bool isRight = true;
+		int allocations = 0;
+		std::thread audio{[&] {
+			clap_process process{};
+			process.frames_count = 64;
+			process.in_events = &in;
+			process.out_events = &out;
+			isRight = plugin->start_processing(plugin);
+			for (int i = 0; i < blocks; ++i) {
+				if (i == 1) allocationsLeft = 1000000; // the first block may
+				isRight = plugin->process(plugin, &process) == 3 && isRight;
+				params->flush(plugin, &in, &out);
+				isRight = tail->get(plugin) == 77 && ports->set_active(plugin, true, 0, true, 32) && isRight;
+				pool->exec(plugin, 0);
+			}
+			allocations = 1000000 - allocationsLeft;
+			allocationsLeft = -1;
+			plugin->stop_processing(plugin);
+			isDone = true;
+		}};
+		bool isSame = true;
+		int asked = 0;
+		while (!isDone || asked < 10) {
+			++asked;
+			isSame = plugin->get_extension(plugin, CLAP_EXT_PARAMS) == params && plugin->get_extension(plugin, CLAP_EXT_TAIL) == tail &&
+				plugin->get_extension(plugin, CLAP_EXT_THREAD_POOL) == pool &&
+				plugin->get_extension(plugin, CLAP_EXT_AUDIO_PORTS_ACTIVATION) == ports &&
+				plugin->get_extension(plugin, CLAP_EXT_LATENCY) && !plugin->get_extension(plugin, CLAP_EXT_RENDER) && isSame;
+		}
+		audio.join();
+		plugin->deactivate(plugin);
+		const auto name = "extensions " + std::to_string(round) + ": ";
+		check(isRight && isSame, name + "while processing");
+		check(notes == blocks, name + std::to_string(notes) + " notes");
+		check(allocations == 0, name + std::to_string(allocations) + " allocations");
+	}
+	plugin->destroy(plugin);
+	wclap_close(wclap);
+}
+
+static void testLookup() {
+	static std::atomic<int> alive;
+	struct Counted {
+		Counted() { ++alive; }
+		~Counted() { --alive; }
+	};
+	using Lookup = wclap_bridge::PluginLookup<Counted, 2>;
+	{
+		Lookup lookup;
+		const auto index = lookup.retain(new Counted);
+		check(lookup.get(index) && !lookup.get(1) && !lookup.get(2), "lookup: found");
+		std::atomic<bool> holds{false};
+		std::thread other{[&] {
+			const auto held = lookup.get(index);
+			holds = true;
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			check(alive == 1, "lookup: kept");
+		}};
+		while (!holds) std::this_thread::yield();
+		lookup.release(index);
+		check(alive == 0 && !lookup.get(index), "lookup: released");
+		other.join();
+		const auto again = lookup.retain(new Counted);
+		{
+			const auto held = lookup.get(again);
+			lookup.release(again, std::chrono::milliseconds{20});
+			check(alive == 1 && !lookup.get(again), "lookup: released later");
+			check(lookup.retain(new Counted) != again && alive == 2, "lookup: the other place");
+		}
+		lookup.release(1);
+		check(lookup.retain(new Counted) == again && alive == 1, "lookup: the first place");
+	}
+	check(alive == 0, "lookup: all released");
+}
+
 static void run(const fs::path &home) {
 	const auto bundle = home / "WCLAP" / "test.wclap", data = home / "data", compiled = home / "compiled";
 	for (auto &folder : {bundle, data / "presets", data / "cache", data / "var", compiled}) fs::create_directories(folder);
@@ -379,6 +642,10 @@ static void run(const fs::path &home) {
 	testProcess(home / "process.wclap");
 	testThreadStart(home / "start.wclap");
 	testConditions(home / "threads.wclap");
+	testValues(home / "values.wclap");
+	testDestroy(home / "destroy.wclap");
+	testLookup();
+	testExtensions(home / "extensions.wclap");
 	wclap_global_deinit();
 }
 
