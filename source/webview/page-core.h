@@ -28,6 +28,17 @@ std::optional<std::filesystem::path> pageSaveTarget(const std::filesystem::path 
 // What a page wants to say, short enough for a dialog
 std::string pageDialogText(std::string_view text, size_t most = 2000);
 
+// A page's name for a file, made harmless: no folders, nothing hidden or invisible, valid on every system. May be
+// empty.
+std::string pageFileName(std::string_view name);
+
+// An address a page gave us: known again without keeping it, as data: ones can be as large as the file
+struct PageAddress {
+	size_t size, hash;
+	explicit PageAddress(std::string_view url) : size(url.size()), hash(std::hash<std::string_view>{}(url)) {}
+	bool operator==(const PageAddress &other) const { return size == other.size && hash == other.hash; }
+};
+
 struct PageResponse {
 	int status = 200;
 	std::vector<std::pair<std::string, std::string>> headers; // with Content-Type
@@ -61,13 +72,14 @@ public:
 	void receiveFromScript(std::string_view text);
 
 	std::function<void(bool down, int keyCode, int modifiers)> unusedKey; // modifiers: 1 shift, 2 ctrl, 4 alt, 8 repeat
-	std::function<void()> userInput; // a click or key in the page, as the script says
-	bool editing = false;            // a text field has the focus
+	std::function<void(bool ends)> userInput; // a click or key in the page, as the script says
+	bool editing = false;                     // a text field has the focus
 
 	// For web views that don't download our own files: the name the page gave the link, or the file's
 	bool isDownload(std::string_view url) const; // one of the links last clicked is one, to this address
-	std::string takeDownloadName(std::string_view url);
-	std::string notAskedToSave(const std::string &fileName) const; // for the user
+	std::string takeDownloadName(std::string_view url, std::string_view suggested = {}); // for a file dialog
+	std::string notAskedToSave(const std::string &fileName, int more) const; // for the user, with `more` other files
+	bool notice(const std::string &text) const; // see PageDialogs::notice. False: the system has to show it
 
 	bool queue(const void *data, size_t size);
 	// base64. Kept until arrived() says that the page has them: resend() puts them back if its process is gone.
@@ -80,40 +92,59 @@ public:
 
 private:
 	std::string startOrigin;
-	std::deque<std::pair<std::string, std::string>> downloads; // links clicked: address, file name
+	static constexpr size_t kMostNames = 64;
+	std::deque<std::pair<PageAddress, std::string>> downloads; // links clicked: address, file name
 	std::vector<std::string> waiting, underway;
 	size_t waitingSize = 0;
 	const std::thread::id thread = std::this_thread::get_id();
 };
 
 // Files a page made itself (blob:, data:) and had clicked. WebKit loses all but the last of several links clicked at
-// once, without a word. So a view notes each here and asks for it again if WebKit doesn't come with it.
+// once, without a word. So a view notes each here and asks for it again if WebKit doesn't come with it. Only as many as
+// the page may save (PageRequests::savesLeft), or it could fill the memory with them.
 class PageDownloads {
 public:
 	static constexpr int again = 500 /* ms */, tries = 10;
+	static constexpr size_t longest = 1 << 20; // of an address to be asked for again
 
 	static bool isOurs(std::string_view url) { return url.rfind("blob:", 0) == 0 || url.rfind("data:", 0) == 0; }
-	void clicked(const std::string &url) { wanted.push_back({url, 0}); }
-	// WebKit has it and wants to know where to put it. False if we asked for it again and it had come after all.
-	bool take(const std::string &url, bool askedAgain) {
-		const auto one = std::find_if(wanted.begin(), wanted.end(), [&](const auto &w) { return w.url == url; });
-		if (one == wanted.end()) return !askedAgain;
-		wanted.erase(one);
-		return true;
+	void clicked(const std::string &url, const std::string &name) {
+		wanted.push_back({PageAddress{url}, url.size() <= longest ? url : "", name, 0});
 	}
-	bool empty() const { return wanted.empty(); }
-	// To be called every `again` ms: those to ask for again, and those that can't be had
+	// WebKit has it and wants to know where to put it: its name, or `other` for one that isn't noted here. Nothing if
+	// we asked for it again and it had come after all.
+	std::optional<std::string> take(std::string_view url, bool askedAgain, const std::string &other) {
+		const PageAddress address{url};
+		const auto one =
+		    std::find_if(wanted.begin(), wanted.end(), [&](const auto &w) { return w.address == address; });
+		if (one == wanted.end()) return askedAgain ? std::optional<std::string>{} : other;
+		const auto name = one->name;
+		wanted.erase(one);
+		return name;
+	}
+	bool has(std::string_view url) const {
+		const PageAddress address{url};
+		return std::any_of(wanted.begin(), wanted.end(), [&](const auto &w) { return w.address == address; });
+	}
+	int count() const { return int(wanted.size()); }
+	void clear() { wanted.clear(); }
+	// To be called every `again` ms: addresses to ask for again, and names of those that can't be had
 	void check(std::vector<std::string> &missing, std::vector<std::string> &lost) {
 		for (auto w = wanted.begin(); w != wanted.end();) {
-			const bool last = ++w->tried > tries;
-			(last ? lost : missing).push_back(w->url);
-			w = last ? wanted.erase(w) : w + 1;
+			if (++w->tried <= tries) {
+				if (!w->url.empty()) missing.push_back(w->url);
+				++w;
+			} else {
+				lost.push_back(w->name);
+				w = wanted.erase(w);
+			}
 		}
 	}
 
 private:
 	struct Wanted {
-		std::string url;
+		PageAddress address;
+		std::string url, name; // url: empty if too long
 		int tried;
 	};
 	std::vector<Wanted> wanted;
@@ -124,21 +155,32 @@ private:
 // A page can make its own clicks, and web views count some of them as the user's. So the views report real input
 // (userInput), which a page can't make, and each lets the page ask for something:
 // - open one link or file, soon after. Not while a dialog is open, nor right after the user has refused one.
-// - save some files, whenever they are ready, one dialog after the other. Cancelling one drops those that wait.
+// - save some files, within a minute (it may have to make them first), one dialog after the other. Cancelling one drops
+//   those that wait. What it may not save the user hears of, once for each input.
 // - a few messages (alert, confirm, prompt), which also come without input.
 class PageRequests {
 public:
 	using Clock = std::chrono::steady_clock;
 	enum class Ask { link, openFiles, save, message, alert };
 
-	static constexpr std::chrono::seconds inputCounts{5}, pauseAfterRefusal{1};
+	static constexpr std::chrono::seconds inputCounts{5}, inputCountsForSaving{60}, pauseAfterRefusal{1};
 	static constexpr int messagesPerInput = 3, savesPerInput = 8;
 
+	std::function<void()> savingCancelled; // by the user: what isn't here yet needn't come
+
+	// A key or button is pressed
 	void userInput(Clock::time_point now = Clock::now()) {
 		input = now;
 		messages = messagesPerInput;
-		saves = savesPerInput;
 		mayNotify = true;
+		if (isSaving) return; // it belongs to the dialog, or comes too early for another
+		saves = savesPerInput;
+		savesUntil = now + inputCountsForSaving;
+	}
+	// The button is released, which is when a page gets its click: the same input, however long it took
+	void userInputEnds(Clock::time_point now = Clock::now()) {
+		if (input) input = now;
+		if (!isSaving) savesUntil = now + inputCountsForSaving;
 	}
 	// Whether the page may ask this now, for all but saving. It counts as asked then.
 	bool allows(Ask ask, Clock::time_point now = Clock::now()) {
@@ -148,30 +190,48 @@ public:
 		input.reset();
 		return true;
 	}
+	// How many files the page may save now
+	int savesLeft(Clock::time_point now = Clock::now()) const {
+		if (savingRefused && now - *savingRefused < pauseAfterRefusal) return 0;
+		if (!isSaving && now > savesUntil) return 0;
+		const auto wait = std::count_if(waiting.begin(), waiting.end(), [](const auto &q) { return bool(q.drop); });
+		return std::min(saves, savesPerInput - int(wait));
+	}
 	// `show` asks where to save, once no dialog is open; `drop` comes instead if the user cancels one before it. False
-	// if the page may not ask: the user should hear of it, through notify().
-	bool save(std::function<void()> show, std::function<void()> drop) {
-		if (saves <= 0) return false;
+	// if the page may not ask: the user should hear of it, see refuse().
+	bool save(std::function<void()> show, std::function<void()> drop, Clock::time_point now = Clock::now()) {
+		if (savesLeft(now) <= 0) return false;
 		--saves;
 		waiting.push_back({std::move(show), std::move(drop)});
 		next();
 		return true;
+	}
+	// A file that isn't saved. The view is to tell() the user of all of them a moment later, when takeRefused() has the
+	// first one's name and how many more there are. Once for each input, so that a page can't make us nag.
+	void refuse(const std::string &name) {
+		if (!refusedFiles && !std::exchange(mayNotify, false)) return;
+		if (!refusedFiles++) refusedName = name;
+	}
+	bool hasRefused() const { return refusedFiles > 0 && !tellsRefused; }
+	void tellRefused(std::function<void(const std::string &name, int more)> show) {
+		tellsRefused = true;
+		tell([this, show] {
+			tellsRefused = false;
+			const int files = std::exchange(refusedFiles, 0);
+			if (files) show(std::exchange(refusedName, {}), files - 1); // else the user has cancelled saving
+		});
 	}
 	// `show` tells the user something, once no dialog is open.
 	void tell(std::function<void()> show) {
 		waiting.push_back({std::move(show), {}});
 		next();
 	}
-	// The same for what a page can bring about: once for each input, so that it can't make us nag.
-	void notify(std::function<void()> show) {
-		if (std::exchange(mayNotify, false)) tell(std::move(show));
-	}
-
 	// A web view wants each question answered once, also when the page goes. Returned for the dialog: takes the answer,
 	// the first time only. `close` takes the dialog away if the page goes first.
 	template <class Answer>
 	std::function<void(Answer)> add(Ask ask, std::function<void(Answer)> answer, std::function<void()> close = {}) {
 		const int number = ++last;
+		if (ask == Ask::save) isSaving = true;
 		auto done = std::make_shared<bool>(false);
 		open[number] = [done, answer, close] {
 			if (std::exchange(*done, true)) return;
@@ -183,6 +243,7 @@ public:
 			const auto reply = answer;
 			const auto stillHere = here;
 			open.erase(number);
+			if (ask == Ask::save) isSaving = false;
 			const auto dropped = answered(ask, says(given));
 			reply(std::move(given)); // may close the view, and us with it
 			for (const auto &question : dropped) question.drop();
@@ -204,8 +265,11 @@ private:
 	std::deque<Question> waiting;
 	std::shared_ptr<int> alive = std::make_shared<int>();
 	int last = 0, messages = messagesPerInput, saves = 0;
-	bool mayNotify = true;
-	std::optional<Clock::time_point> input, refused; // input: not used yet
+	int refusedFiles = 0;
+	std::string refusedName; // the first one's
+	bool mayNotify = true, tellsRefused = false, isSaving = false;
+	Clock::time_point savesUntil{};
+	std::optional<Clock::time_point> input, refused, savingRefused; // input: not used yet
 
 	void next() {
 		const std::weak_ptr<int> here = alive;
@@ -219,19 +283,28 @@ private:
 	std::vector<Question> answered(Ask ask, bool agreed) {
 		std::vector<Question> dropped;
 		if (ask == Ask::alert) return dropped; // closing it says nothing
-		if (!agreed) refused = Clock::now();
+		const auto now = Clock::now();
+		if (!agreed) refused = now;
 		if (ask != Ask::save) {
 			input.reset();
-			if (agreed) input = Clock::now();
-			if (agreed && !saves) saves = 1;
-		} else if (!agreed) {
-			saves = 0;
+			if (!agreed) return dropped;
+			input = now;
+			if (now > savesUntil) saves = 0;
+			saves = std::max(saves, 1);
+			savesUntil = now + inputCountsForSaving;
+		} else if (agreed) {
+			savesUntil = now + inputCountsForSaving; // for the other files
+		} else {
+			savingRefused = now;
+			saves = refusedFiles = 0;
+			mayNotify = false;
 			std::deque<Question> others;
 			for (auto &question : std::exchange(waiting, {})) {
 				if (question.drop) dropped.push_back(std::move(question));
 				else others.push_back(std::move(question));
 			}
 			waiting = std::move(others);
+			if (savingCancelled) savingCancelled();
 		}
 		return dropped;
 	}

@@ -56,6 +56,7 @@ void input(PageView &view) {
 	}
 }
 bool canInput() { return true; }
+bool finishesWithoutView() { return true; }
 bool kill(PageView &view) {
 	webkit_web_view_terminate_web_process(web(view));
 	return true;

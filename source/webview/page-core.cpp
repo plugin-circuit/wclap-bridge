@@ -222,6 +222,60 @@ std::string pageDialogText(std::string_view text, size_t most) {
 	return std::string{text.substr(0, end)} + "\xe2\x80\xa6";
 }
 
+std::string pageFileName(std::string_view name) {
+	name.remove_prefix(name.find_last_of("/\\") + 1); // npos + 1 is 0
+	if (name.size() > 4096) name.remove_prefix(name.size() - 4096);
+	std::string clean;
+	for (size_t i = 0; i < name.size();) {
+		const auto first = static_cast<unsigned char>(name[i]);
+		const size_t length = first < 0x80 ? 1 : first >= 0xf0 && first < 0xf5 ? 4 : first >= 0xe0 ? 3 : 2;
+		char32_t c = length == 1 ? first : first & (0x7f >> length);
+		bool valid = first < 0x80 || (first >= 0xc2 && first < 0xf5);
+		for (size_t k = 1; k < length && valid; ++k) {
+			valid = i + k < name.size() && (name[i + k] & 0xc0) == 0x80;
+			if (valid) c = c << 6 | (name[i + k] & 0x3f);
+		}
+		if (!valid) {
+			++i;
+			continue;
+		}
+		const auto in = [c](char32_t from, char32_t to) { return c >= from && c <= to; };
+		// control characters, and those that turn the direction of the text or can't be seen
+		const bool hidden = in(0, 0x1f) || in(0x7f, 0x9f) || c == 0xad || c == 0x61c || c == 0x180e ||
+		                    in(0x200b, 0x200c) || in(0x200e, 0x200f) || in(0x2028, 0x202e) || in(0x2060, 0x206f) ||
+		                    in(0xd800, 0xdfff) || c == 0xfeff || in(0xfff0, 0xfffb) || in(0xe0000, 0xe0fff);
+		if (c < 0x80 && std::string_view{"<>:\"|?*"}.find(char(c)) != std::string_view::npos)
+			clean += '_'; // for Windows
+		else if (!hidden) clean.append(name.substr(i, length));
+		i += length;
+	}
+	// a leading dot hides a file, and Windows drops dots and spaces at the end
+	clean.erase(0, clean.find_first_not_of(". "));
+	const auto trimEnd = [&clean] { clean.erase(clean.find_last_not_of(". ") + 1); };
+	trimEnd();
+	if (constexpr size_t most = 200; clean.size() > most) { // room for more on every system. The extension stays
+		const auto dot = clean.rfind('.');
+		const auto extension = dot != std::string::npos && clean.size() - dot <= 16 ? clean.substr(dot) : "";
+		size_t end = most - extension.size();
+		while (end && (clean[end] & 0xc0) == 0x80) --end; // not inside a character
+		clean = clean.substr(0, end) + extension;
+		trimEnd();
+	}
+	// Windows' devices, with any extension
+	auto base = clean.substr(0, clean.find('.'));
+	base.erase(base.find_last_not_of(' ') + 1);
+	for (auto &c : base)
+		if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+	bool device =
+	    base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" || base == "CONIN$" || base == "CONOUT$";
+	if (base.rfind("COM", 0) == 0 || base.rfind("LPT", 0) == 0) {
+		const auto number = base.substr(3);
+		device = (number.size() == 1 && number[0] >= '0' && number[0] <= '9') || number == "\xc2\xb9" ||
+		         number == "\xc2\xb2" || number == "\xc2\xb3"; // superscript digits count, too
+	}
+	return device ? "_" + clean : clean;
+}
+
 PageCore::PageCore(PageOptions o, const std::string &scheme, const std::string &hostSuffix)
     : options(std::move(o)), origin(scheme + "://" + pageHostName(options.pluginId) + hostSuffix) {
 	const std::string start = encodeUrl(options.start);
@@ -311,10 +365,11 @@ void PageCore::receiveFromScript(std::string_view text) {
 			options.receive(data.data(), data.size());
 	} else if (kind == 'd') {
 		const auto line = text.find('\n');
-		downloads.emplace_back(text.substr(0, line), line == std::string_view::npos ? "" : text.substr(line + 1));
-		if (downloads.size() > size_t(PageRequests::savesPerInput)) downloads.pop_front();
+		downloads.emplace_back(
+		    text.substr(0, line), line == std::string_view::npos ? "" : pageFileName(text.substr(line + 1)));
+		if (downloads.size() > kMostNames) downloads.pop_front();
 	} else if (kind == 'u' && userInput) {
-		userInput();
+		userInput(text == "0");
 	} else if (kind == 'e') {
 		editing = text == "1";
 	} else if (kind == 'k' && unusedKey) { // "<d or u>,<key code>,<modifiers>"
@@ -325,27 +380,36 @@ void PageCore::receiveFromScript(std::string_view text) {
 }
 
 bool PageCore::isDownload(std::string_view url) const {
-	return std::any_of(downloads.begin(), downloads.end(), [&](const auto &link) { return link.first == url; });
+	const PageAddress address{url};
+	return std::any_of(downloads.begin(), downloads.end(), [&](const auto &link) { return link.first == address; });
 }
 
-std::string PageCore::takeDownloadName(std::string_view url) {
+std::string PageCore::takeDownloadName(std::string_view url, std::string_view suggested) {
+	const PageAddress address{url};
 	const auto link =
-	    std::find_if(downloads.begin(), downloads.end(), [&](const auto &one) { return one.first == url; });
-	std::string given;
+	    std::find_if(downloads.begin(), downloads.end(), [&](const auto &one) { return one.first == address; });
+	std::string name;
 	if (link != downloads.end()) {
-		given = link->second;
+		name = link->second;
 		downloads.erase(link);
 	}
-	if (!given.empty()) return given;
-	const auto path = decodePagePath(url).value_or("");
-	const auto name = path.substr(path.rfind('/') + 1);
+	if (name.empty()) name = pageFileName(suggested);
+	if (name.empty() && !PageDownloads::isOurs(url)) name = pageFileName(decodePagePath(url).value_or(""));
 	return name.empty() ? "download" : name;
 }
 
-std::string PageCore::notAskedToSave(const std::string &fileName) const {
+std::string PageCore::notAskedToSave(const std::string &fileName, int more) const {
 	const auto &name = options.pluginName.empty() ? options.pluginId : options.pluginName;
-	return "\"" + pageDialogText(fileName, 100) + "\" from " + name +
-	       " wasn't saved. Click in the plugin's window and export it again.";
+	return "\"" + pageDialogText(fileName, 100) + "\"" + (more ? " and " + std::to_string(more) + " more" : "") +
+	       " from " + pageDialogText(name, 100) + (more ? " weren't" : " wasn't") +
+	       " saved. Click in the plugin's window and export again, at most " +
+	       std::to_string(PageRequests::savesPerInput) +
+	       " files at once. If it takes over a minute, click there again meanwhile.";
+}
+
+bool PageCore::notice(const std::string &text) const {
+	if (options.dialogs.notice) options.dialogs.notice(text);
+	return options.dialogs.notice || options.dialogs.message;
 }
 
 bool PageCore::queue(const void *data, size_t size) {
@@ -460,7 +524,7 @@ std::string PageCore::script(const std::string &transport) {
 		const shift = getter(KeyboardEvent, 'shiftKey'), ctrl = getter(KeyboardEvent, 'ctrlKey')
 		const alt = getter(KeyboardEvent, 'altKey'), repeat = getter(KeyboardEvent, 'repeat')
 
-		const input = (event) => { if (event.isTrusted) post('u') }
+		const input = (event) => { if (event.isTrusted && !(typeOf(event) === 'keydown' && repeat(event))) post(typeOf(event) === 'pointerup' ? 'u0' : 'u1') }
 		for (const type of ['pointerdown', 'pointerup', 'keydown']) window.addEventListener(type, input, true)
 
 		const uses = (e, key) => { // may ask the page's own functions: it could use the key anyway

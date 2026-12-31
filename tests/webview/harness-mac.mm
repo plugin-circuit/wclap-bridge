@@ -94,6 +94,7 @@ void input(PageView &view) {
 	}
 }
 bool canInput() { return true; }
+bool finishesWithoutView() { return true; }
 bool kill(PageView &view) {
 	const SEL process = NSSelectorFromString(@"_webProcessIdentifier");
 	if (![web(view) respondsToSelector:process]) return false;

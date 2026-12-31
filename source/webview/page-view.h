@@ -34,6 +34,9 @@ struct PageDialogs {
 	std::function<void(Kind, const std::string &text, const std::string &defaultAnswer,
 	    std::function<void(std::optional<std::string>)> done)>
 	    message;
+	// A file couldn't be saved, and there is no window any more to say so in. May come after the view is gone, so it
+	// must not need anything of the view's. If `message` is replaced but this isn't, nobody is told.
+	std::function<void(const std::string &text)> notice;
 	std::function<void(const std::string &url)> openLink; // http, https and mailto, in the default browser
 };
 

@@ -48,6 +48,7 @@ void pump(int milliseconds) {
 }
 void input(PageView &) {}
 bool canInput() { return false; } // Windows' own list of what was pressed can't be made up
+bool finishesWithoutView() { return false; }
 bool kill(PageView &) { return false; }
 bool tellsFrames() { return true; }
 bool hasClipboardToItself() { return false; }

@@ -117,8 +117,8 @@ public:
 		// system only.
 		for (const auto *input : {"button-press-event", "button-release-event", "touch-event", "key-press-event"})
 			connect(
-			    view, input, +[](GtkWidget *, GdkEvent *, LinuxPageView *self) -> gboolean {
-				    self->requests.userInput();
+			    view, input, +[](GtkWidget *, GdkEvent *event, LinuxPageView *self) -> gboolean {
+				    self->tookInput(event);
 				    return FALSE;
 			    });
 		// WebKit holds a key back until the page has seen it, and lets it through if that didn't use it. It doesn't do
@@ -132,6 +132,7 @@ public:
 		    this);
 		connect(
 		    view, "key-release-event", +[](GtkWidget *, GdkEventKey *event, LinuxPageView *self) -> gboolean {
+			    self->heldKey = -1;
 			    if (self->hostKeys.erase(event->hardware_keycode)) self->toHost(event);
 			    return FALSE;
 		    });
@@ -229,6 +230,7 @@ private:
 	int width = 400, height = 300;
 	bool visible = true;
 	std::set<guint16> hostKeys; // pressed ones the host got
+	int heldKey = -1;
 	gint64 lastCrash = -G_MAXINT64 / 2;
 	WebKitScriptMessageReply *poll = nullptr; // the page waits for messages
 	JSCContext *pollContext = nullptr;
@@ -341,7 +343,12 @@ private:
 		if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
 			if (webkit_response_policy_decision_is_mime_type_supported(WEBKIT_RESPONSE_POLICY_DECISION(decision)))
 				return FALSE;
-			webkit_policy_decision_download(decision);
+			if (requests.savesLeft() > downloads.count()) webkit_policy_decision_download(decision);
+			else {
+				webkit_policy_decision_ignore(decision);
+				auto *request = webkit_response_policy_decision_get_request(WEBKIT_RESPONSE_POLICY_DECISION(decision));
+				refuse(core->takeDownloadName(webkit_uri_request_get_uri(request)));
+			}
 			return TRUE;
 		}
 		auto *action =
@@ -353,17 +360,20 @@ private:
 			if (clicked) openLink(url.c_str());
 			return TRUE;
 		}
-		if (core->isServed(url) && core->isDownload(url)) { // WebKit's downloads know nothing of our scheme
-			webkit_policy_decision_ignore(decision);
-			saveServed(url);
-			return TRUE;
-		}
-		if (PageDownloads::isOurs(url) && core->isDownload(url)) {
-			downloads.clicked(url);
-			if (!checking)
-				checking = g_timeout_add(
-				    PageDownloads::again, G_SOURCE_FUNC(+[](LinuxPageView *self) { return self->check(); }), this);
-			return FALSE;
+		if (core->isDownload(url)) {
+			const bool served = core->isServed(url); // WebKit's downloads know nothing of our scheme
+			if (served || PageDownloads::isOurs(url)) {
+				const auto name = core->takeDownloadName(url);
+				const bool mayAsk = requests.savesLeft() > downloads.count();
+				if (served || !mayAsk) webkit_policy_decision_ignore(decision);
+				if (!mayAsk) refuse(name);
+				else if (served) saveServed(url, name);
+				else {
+					downloads.clicked(url, name);
+					checkLater();
+				}
+				return served || !mayAsk;
+			}
 		}
 		if (core->isOwnPage(url)) return FALSE;
 		for (const auto *inner : {"about:", "blob:", "data:"}) // frames; WebKit itself refuses data: for the window
@@ -380,6 +390,7 @@ private:
 	struct Download {
 		std::filesystem::path target, file;
 		std::string error;
+		std::shared_ptr<const PageCore> page;
 	};
 	static std::filesystem::path besides(const std::filesystem::path &target) {
 		return target.parent_path() /
@@ -389,7 +400,8 @@ private:
 	static void keepPermissions(const std::filesystem::path &file, const std::filesystem::path &old) {
 		std::error_code none;
 		const auto status = std::filesystem::status(old, none);
-		if (std::filesystem::exists(status)) std::filesystem::permissions(file, status.permissions(), none);
+		if (std::filesystem::exists(status))
+			std::filesystem::permissions(file, status.permissions() & std::filesystem::perms::all, none); // no setuid
 	}
 	static std::string putInPlace(const std::filesystem::path &file, const std::filesystem::path &target) {
 		std::error_code error, ignored;
@@ -398,15 +410,16 @@ private:
 		if (error) std::filesystem::remove(file, ignored);
 		return error ? error.message() : "";
 	}
+	static std::string whyNotSaved(const std::filesystem::path &target, const std::string &why) {
+		return "\"" + target.filename().string() + "\" couldn't be saved." + (why.empty() ? "" : "\n" + why);
+	}
 	void notSaved(const std::filesystem::path &target, const std::string &why) {
-		const auto text = "\"" + target.filename().string() + "\" couldn't be saved." + (why.empty() ? "" : "\n" + why);
-		requests.tell([=, this] { showAlert(text); });
+		requests.tell([this, text = whyNotSaved(target, why)] { showAlert(text); });
 	}
 	void showAlert(const std::string &text) {
 		if (const auto show = dialogs.message) // a copy: it may close us
 			return show(PageDialogs::Kind::alert, text, "", requests.add<Answer>(Ask::alert, [](Answer) {}));
-		auto *dialog = gtk_message_dialog_new(
-		    nullptr, GtkDialogFlags(0), GTK_MESSAGE_WARNING, GTK_BUTTONS_CLOSE, "%s", text.c_str());
+		auto *dialog = alertWith(text);
 		using Finish = std::function<void(Answer)>;
 		auto *finish = new Finish(requests.add<Answer>(
 		    Ask::alert, [](Answer) {}, [dialog] { gtk_widget_destroy(dialog); })); // and with it `finish`
@@ -420,21 +433,48 @@ private:
 		gtk_widget_show(dialog);
 	}
 
+	static GtkWidget *alertWith(const std::string &text) {
+		return gtk_message_dialog_new(
+		    nullptr, GtkDialogFlags(0), GTK_MESSAGE_WARNING, GTK_BUTTONS_CLOSE, "%s", text.c_str());
+	}
+	// When the view is gone: nobody waits for it
+	static void notice(const PageCore &page, const std::string &text) {
+		if (page.notice(text)) return;
+		auto *dialog = alertWith(text);
+		g_signal_connect(dialog, "response", G_CALLBACK(gtk_widget_destroy), nullptr);
+		gtk_widget_show(dialog);
+	}
+
 	static constexpr const char *kAgain = "wclap-again";
 	PageDownloads downloads;
 	guint checking = 0;
-	gboolean check() {
+	void checkLater() {
+		if (!checking)
+			checking = g_timeout_add(PageDownloads::again, G_SOURCE_FUNC(+[](LinuxPageView *self) -> gboolean {
+				self->check();
+				return FALSE;
+			}),
+			    this);
+	}
+	void refuse(const std::string &name) {
+		requests.refuse(name);
+		if (requests.hasRefused()) checkLater();
+	}
+	void check() {
 		std::vector<std::string> missing, lost;
 		downloads.check(missing, lost);
-		const bool more = !downloads.empty();
-		if (!more) checking = 0;
+		checking = 0;
+		if (downloads.count()) checkLater();
 		for (const auto &url : missing) {
 			auto *download = webkit_web_view_download_uri(view, url.c_str());
 			g_object_set_data(G_OBJECT(download), kAgain, download);
 			g_object_unref(download); // WebKit keeps it until it is done
 		}
-		if (!lost.empty()) tellNotAsked(core->takeDownloadName(lost[0])); // may close us
-		return more;
+		for (const auto &name : lost) requests.refuse(name);
+		if (requests.hasRefused())
+			requests.tellRefused([this](const std::string &name, int more) {
+				showAlert(core->notAskedToSave(name, more));
+			}); // may close us
 	}
 	static std::string addressOf(WebKitDownload *download) {
 		auto *request = webkit_download_get_request(download);
@@ -444,15 +484,20 @@ private:
 	static gboolean decideDestination(WebKitDownload *download, char *suggested, gpointer) {
 		auto *owner = ownerOf(webkit_download_get_web_view(download));
 		const auto url = addressOf(download);
-		if (!owner || !owner->downloads.take(url, g_object_get_data(G_OBJECT(download), kAgain))) {
+		std::optional<std::string> name;
+		if (owner) {
+			const bool again = g_object_get_data(G_OBJECT(download), kAgain);
+			const auto known = owner->downloads.has(url) || again
+			                       ? ""
+			                       : owner->core->takeDownloadName(url, suggested ? suggested : "");
+			name = owner->downloads.take(url, again, known);
+		}
+		if (!name) {
 			webkit_download_cancel(download);
 			return TRUE;
 		}
 		g_object_ref(download);
-		const auto name = owner->core->isDownload(url) ? owner->core->takeDownloadName(url)
-		                  : suggested                  ? std::string{suggested}
-		                                               : "download";
-		owner->saveFile(name, [download](std::filesystem::path target) {
+		owner->saveFile(*name, [download, page = owner->core](std::filesystem::path target) {
 			std::string why;
 			const auto behind = pageSaveTarget(target, why);
 			if (target.empty() || !behind) {
@@ -460,7 +505,7 @@ private:
 				if (!behind && view) view->notSaved(target, why);
 				webkit_download_cancel(download);
 			} else {
-				auto *saving = new Download{*behind, besides(*behind), ""};
+				auto *saving = new Download{*behind, besides(*behind), "", page};
 				g_signal_connect(download, "failed",
 				    G_CALLBACK(+[](WebKitDownload *, GError *error, Download *d) { d->error = error->message; }),
 				    saving);
@@ -470,8 +515,10 @@ private:
 					    std::error_code ignored;
 					    if (d->error.empty()) d->error = putInPlace(d->file, d->target);
 					    else std::filesystem::remove(d->file, ignored);
-					    auto *view = ownerOf(webkit_download_get_web_view(self));
-					    if (view && !d->error.empty()) view->notSaved(d->target, d->error);
+					    if (d->error.empty()) return;
+					    if (auto *view = ownerOf(webkit_download_get_web_view(self)))
+						    view->notSaved(d->target, d->error);
+					    else notice(*d->page, whyNotSaved(d->target, d->error));
 				    }),
 				    saving, +[](gpointer d, GClosure *) { delete static_cast<Download *>(d); }, GConnectFlags(0));
 				webkit_download_set_destination(download, saving->file.c_str());
@@ -481,8 +528,8 @@ private:
 		return TRUE;
 	}
 
-	void saveServed(const std::string &url) {
-		saveFile(core->takeDownloadName(url), [this, page = core, url](std::filesystem::path target) {
+	void saveServed(const std::string &url, const std::string &name) {
+		saveFile(name, [this, page = core, url](std::filesystem::path target) {
 			if (target.empty()) return;
 			const auto response = page->respond(url, "");
 			if (page->closed) return;
@@ -505,10 +552,7 @@ private:
 	void saveFile(const std::string &name, std::function<void(std::filesystem::path)> answer) {
 		if (requests.save([=, this] { showSaveDialog(name, answer); }, [=] { answer({}); })) return;
 		answer({});
-		tellNotAsked(name);
-	}
-	void tellNotAsked(const std::string &name) {
-		requests.notify([=, this] { showAlert(core->notAskedToSave(name)); });
+		refuse(name);
 	}
 	void showSaveDialog(const std::string &name, std::function<void(std::filesystem::path)> answer) {
 		if (const auto save = dialogs.saveFile) return save(name, requests.add(Ask::save, std::move(answer)));
@@ -618,6 +662,22 @@ private:
 		XSetInputFocus(display(), window(), RevertToParent, when);
 		tellPlug(XEMBED_WINDOW_ACTIVATE, 0, when);
 		tellPlug(XEMBED_FOCUS_IN, XEMBED_FOCUS_CURRENT, when);
+	}
+
+	void tookInput(const GdkEvent *event) {
+		switch (event->type) {
+		case GDK_KEY_PRESS:
+			if (std::exchange(heldKey, event->key.hardware_keycode) == event->key.hardware_keycode) return; // repeats
+			return requests.userInput();
+		case GDK_BUTTON_PRESS: // for a double click there is another event besides
+		case GDK_TOUCH_BEGIN:
+			return requests.userInput();
+		case GDK_BUTTON_RELEASE:
+		case GDK_TOUCH_END:
+			return requests.userInputEnds();
+		default:
+			return;
+		}
 	}
 
 	void toHost(const GdkEventKey *key) {

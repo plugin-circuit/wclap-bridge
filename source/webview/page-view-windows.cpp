@@ -24,6 +24,7 @@ namespace wclap_bridge {
 namespace {
 
 constexpr UINT kAskUser = WM_APP + 1;
+constexpr UINT_PTR kRefused = 1; // timer
 
 std::wstring wide(std::string_view text) {
 	std::wstring result(size_t(MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0)), 0);
@@ -117,8 +118,10 @@ public:
 		if (!window) return;
 		SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
 		core->unusedKey = [this](bool down, int key, int modifiers) { unusedKey(down, key, modifiers); };
-		core->userInput = [this] {
-			if (isUserHere()) requests.userInput();
+		core->userInput = [this](bool ends) {
+			if (!isUserHere()) return;
+			if (ends) requests.userInputEnds();
+			else requests.userInput();
 		};
 		start();
 	}
@@ -265,6 +268,11 @@ private:
 			case WM_ERASEBKGND:
 				if (!self->missing) return 1; // the page does it, or nobody: no flash of white
 				break;
+			case WM_TIMER:
+				if (w != kRefused) break;
+				KillTimer(self->window, kRefused);
+				self->tellRefused();
+				return 0;
 			case kAskUser:
 				if (!self->questions.empty()) {
 					const auto question = std::move(self->questions.front());
@@ -533,7 +541,7 @@ private:
 		event->GetDeferral(deferral.out());
 		LPWSTR proposed = nullptr;
 		event->get_ResultFilePath(&proposed);
-		const auto name = narrow(std::filesystem::path{wide(take(proposed))}.filename().native());
+		const auto name = core->takeDownloadName("", take(proposed)); // the browser's folder goes
 		const std::function<void(std::filesystem::path)> answer = [download, deferral](std::filesystem::path file) {
 			if (file.empty()) download->put_Cancel(TRUE);
 			else download->put_ResultFilePath(file.c_str());
@@ -541,8 +549,13 @@ private:
 		};
 		if (requests.save([=, this] { showSaveDialog(name, answer); }, [=] { answer({}); })) return;
 		answer({});
-		requests.notify([=, this] {
-			showMessage(PageDialogs::Kind::alert, core->notAskedToSave(name), "",
+		requests.refuse(name);
+		if (requests.hasRefused()) SetTimer(window, kRefused, PageDownloads::again, nullptr); // there may be more
+	}
+	void tellRefused() {
+		if (!requests.hasRefused()) return;
+		requests.tellRefused([this](const std::string &name, int more) {
+			showMessage(PageDialogs::Kind::alert, core->notAskedToSave(name, more), "",
 			    requests.add<Answer>(Ask::alert, [](Answer) {}));
 		});
 	}

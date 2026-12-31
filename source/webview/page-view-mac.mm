@@ -112,6 +112,7 @@ public:
 		const SEL background = NSSelectorFromString(@"_setDrawsBackground:");
 		if ([view respondsToSelector:background])
 			reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(view, background, NO);
+		requests.savingCancelled = [this] { downloads.clear(); };
 		load();
 	}
 
@@ -233,14 +234,19 @@ private:
 
 	API_AVAILABLE(macos(11.3)) WKNavigationActionPolicy download(NSURL *url) {
 		const auto text = string(url.absoluteString);
+		const bool mayAsk = requests.savesLeft() > downloads.count();
+		if (mayAsk && !core->isServed(text) && !PageDownloads::isOurs(text)) return WKNavigationActionPolicyDownload;
+		const auto fileName = core->takeDownloadName(text);
+		if (!mayAsk) {
+			refuse(fileName);
+			return WKNavigationActionPolicyCancel;
+		}
 		if (!core->isServed(text)) {
-			if (PageDownloads::isOurs(text)) {
-				downloads.clicked(text);
-				if (!std::exchange(checking, true)) checkLater(delegate);
-			}
+			downloads.clicked(text, fileName);
+			checkLater();
 			return WKNavigationActionPolicyDownload;
 		}
-		auto *name = string(core->takeDownloadName(text));
+		auto *name = string(fileName);
 		// WebKit's downloads know nothing of our scheme
 		const auto page = core;
 		saveFile(name, ^(NSURL *target) {
@@ -302,53 +308,85 @@ private:
 		[files removeItemAtURL:file.URLByDeletingLastPathComponent error:nil];
 		return done;
 	}
-	void notSaved(NSURL *target, NSError *error) {
+	static NSString *whyNotSaved(NSURL *target, NSError *error) {
 		auto *text = [NSString stringWithFormat:@"“%@” couldn’t be saved.", target.lastPathComponent];
 		// WebKit's own are numbers ("NSURLErrorDomain error -999" for a full disk)
 		if (error && ![error.domain isEqualToString:NSURLErrorDomain])
 			text = [text stringByAppendingFormat:@"\n%@", error.localizedDescription];
-		requests.tell([=, this] { message(PageDialogs::Kind::alert, text, nil, [](Answer) {}); });
+		return text;
+	}
+	void notSaved(NSURL *target, NSError *error) {
+		auto *text = whyNotSaved(target, error);
+		requests.tell([=, this] { tellUser(text); });
+	}
+	void tellUser(NSString *text) {
+		if (view.window || dialogs.message) message(PageDialogs::Kind::alert, text, nil, [](Answer) {});
+		else notice(*core, text);
+	}
+	// Without a window of ours: the system shows it, and nobody waits for it
+	static void notice(const PageCore &page, NSString *text) {
+		if (page.notice(string(text))) return;
+		const auto &options = page.options;
+		auto *title = string(options.pluginName.empty() ? options.pluginId : options.pluginName);
+		CFUserNotificationDisplayNotice(0, kCFUserNotificationCautionAlertLevel, nullptr, nullptr, nullptr,
+		    (__bridge CFStringRef)title, (__bridge CFStringRef)text, nullptr);
 	}
 
 	// WebKit's own downloads (of blobs, say). They go on if our view is closed: the download keeps its delegate.
-	static constexpr char kDelegate = 0, kTarget = 0, kFile = 0, kAgain = 0;
+	static constexpr char kDelegate = 0, kTarget = 0, kFile = 0, kAgain = 0, kNotice = 0;
 	API_AVAILABLE(macos(11.3)) static void follow(WKDownload *download, id delegate) {
 		objc_setAssociatedObject(download, &kDelegate, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 		download.delegate = delegate;
 	}
 	PageDownloads downloads;
 	bool checking = false;
-	API_AVAILABLE(macos(11.3)) static void checkLater(id delegate) {
+	void checkLater() {
+		if (std::exchange(checking, true)) return;
+		id mine = delegate;
 		dispatch_after(
 		    dispatch_time(DISPATCH_TIME_NOW, PageDownloads::again * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-			    if (auto *owner = ownerOf(delegate)) owner->check(delegate);
+			    if (auto *owner = ownerOf(mine)) owner->check();
 		    });
 	}
-	API_AVAILABLE(macos(11.3)) void check(id delegate) {
+	void refuse(const std::string &name) {
+		requests.refuse(name);
+		if (requests.hasRefused()) checkLater();
+	}
+	void check() {
 		std::vector<std::string> missing, lost;
 		downloads.check(missing, lost);
-		checking = !downloads.empty();
-		if (checking) checkLater(delegate);
-		for (const auto &url : missing)
-			[view startDownloadUsingRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:string(url)]]
-			              completionHandler:^(WKDownload *download) {
-				              objc_setAssociatedObject(download, &kAgain, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-				              follow(download, delegate);
-			              }];
-		if (!lost.empty()) tellNotAsked(string(core->takeDownloadName(lost[0])));
+		checking = false;
+		if (downloads.count()) checkLater();
+		id mine = delegate;
+		if (@available(macOS 11.3, *))
+			for (const auto &url : missing)
+				[view startDownloadUsingRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:string(url)]]
+				              completionHandler:^(WKDownload *download) {
+					              objc_setAssociatedObject(download, &kAgain, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+					              follow(download, mine);
+				              }];
+		for (const auto &name : lost) requests.refuse(name);
+		if (requests.hasRefused())
+			requests.tellRefused([this](const std::string &name, int more) {
+				tellUser(string(core->notAskedToSave(name, more)));
+			}); // may close us
 	}
-	API_AVAILABLE(macos(11.3)) void save(WKDownload *download, NSString *name, void (^handler)(NSURL *)) {
+	API_AVAILABLE(macos(11.3)) void save(WKDownload *download, NSString *suggested, void (^handler)(NSURL *)) {
 		const auto url = string(download.originalRequest.URL.absoluteString);
-		if (!downloads.take(url, objc_getAssociatedObject(download, &kAgain) != nil)) return handler(nil);
-		if (core->isDownload(url)) name = string(core->takeDownloadName(url));
+		const bool again = objc_getAssociatedObject(download, &kAgain) != nil;
+		const auto known = downloads.has(url) || again ? "" : core->takeDownloadName(url, string(suggested));
+		const auto name = downloads.take(url, again, known);
+		if (!name) return handler(nil);
 		const auto page = core;
-		saveFile(name, ^(NSURL *target) {
+		saveFile(string(*name), ^(NSURL *target) {
 			NSError *error = nil;
 			auto *asked = target;
 			if (target) target = behind(target, &error);
 			auto *file = target ? placeFor(target, &error) : nil;
 			objc_setAssociatedObject(download, &kTarget, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 			objc_setAssociatedObject(download, &kFile, file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			objc_setAssociatedObject(
+			    download, &kNotice, ^(NSString *text) { notice(*page, text); }, OBJC_ASSOCIATION_COPY_NONATOMIC);
 			handler(file); // nil: cancelled
 			if (error && !page->closed) notSaved(asked, error);
 		});
@@ -359,7 +397,9 @@ private:
 		if (!file) return; // refused before
 		if (error) [[NSFileManager defaultManager] removeItemAtURL:file.URLByDeletingLastPathComponent error:nil];
 		else if (putInPlace(file, target, &error)) return;
-		if (owner) owner->notSaved(target, error);
+		if (owner) return owner->notSaved(target, error);
+		void (^tell)(NSString *) = objc_getAssociatedObject(download, &kNotice);
+		tell(whyNotSaved(target, error));
 	}
 
 	void crashed() {
@@ -410,12 +450,7 @@ private:
 		};
 		if (requests.save([=, this] { showSavePanel(name, answer); }, [=] { answer({}); })) return;
 		answer({});
-		tellNotAsked(name);
-	}
-	void tellNotAsked(NSString *name) {
-		requests.notify([=, this] {
-			message(PageDialogs::Kind::alert, string(core->notAskedToSave(string(name))), nil, [](Answer) {});
-		});
+		refuse(string(name));
 	}
 	void showSavePanel(NSString *name, std::function<void(std::filesystem::path)> answer) {
 		if (const auto save = dialogs.saveFile) return save(string(name), requests.add(Ask::save, answer));
@@ -512,7 +547,10 @@ private:
 			    @selector(willOpenMenu:withEvent:), ^(id, NSMenu *menu, NSEvent *) { [menu removeAllItems]; });
 			for (const SEL mouse : { @selector(mouseDown:), @selector(mouseUp:) })
 				maker.override(mouse, ^(id self, NSEvent *event) {
-					if (auto *owner = ownerOf(self)) owner->requests.userInput();
+					if (auto *owner = ownerOf(self)) {
+						if (mouse == @selector(mouseDown:)) owner->requests.userInput();
+						else owner->requests.userInputEnds();
+					}
 					callSuper<void>(self, mouse, event);
 				});
 			maker.override(@selector(keyDown:), ^(id self, NSEvent *event) {

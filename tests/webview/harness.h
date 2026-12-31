@@ -17,6 +17,7 @@ void pump(int milliseconds);
 void input(PageView &view);
 // Runs code in the page as the engine does for a click. Without input() before it, that is a click the page made up.
 void run(PageView &view, const std::string &js);
+bool finishesWithoutView();                   // a download goes on when its view is closed
 bool canInput();                              // false: input() does nothing
 bool kill(PageView &view);                    // ends the page's process; false if it can't
 bool hasParent(PageView &view, void *parent); // null: none
