@@ -1,5 +1,7 @@
 #include "wclap-bridge.h"
 
+#include "find-wclaps.h"
+
 #include "clap/all.h"
 
 #include "semver/semver.hpp"
@@ -10,7 +12,6 @@
 #include <string>
 #include <cstring>
 #include <vector>
-#include <filesystem>
 
 #ifndef LOG_EXPR
 #	define LOG_EXPR(expr) std::cout << #expr " = " << (expr) << std::endl;
@@ -181,24 +182,9 @@ private:
 	void *handle = nullptr;
 };
 static std::vector<Wclap> wclapList;
-bool endsWith(const std::string &str, const std::string &end) {
-	if (str.size() < end.size()) return false;
-	auto strEnd = str.substr(str.size() - end.size());
-	for (auto &c : strEnd) {
-		if (c >= 'A' && c <= 'Z') c -= ('a' - 'A');
-	}
-	return strEnd == end;
-}
 void scanWclapDirectory(const std::string &pathStr) {
 	wclapDirs.push_back(pathStr);
-	
-	if (!std::filesystem::exists(pathStr)) return;
-	for (auto &entry : std::filesystem::recursive_directory_iterator(pathStr)) {
-		auto wclapPath = entry.path().string();
-		if (endsWith(wclapPath, ".wclap") || endsWith(wclapPath, ".wclap.wasm")) {
-			wclapList.emplace_back(wclapPath);
-		}
-	}
+	for (auto &wclapPath : findWclaps(pathStr)) wclapList.emplace_back(wclapPath);
 }
 
 struct Plugin {

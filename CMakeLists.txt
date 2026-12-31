@@ -40,3 +40,11 @@ endif()
 
 target_include_directories(wclap-bridge PRIVATE wasmtime)
 target_link_libraries(wclap-bridge PRIVATE wasmtime)
+
+if(WCLAP_BRIDGE_BUILD_TESTS)
+	enable_testing()
+	add_executable(paths-test tests/paths/paths-test.cpp)
+	target_include_directories(paths-test PRIVATE plugin/source)
+	target_link_libraries(paths-test PRIVATE wclap-bridge wasmtime)
+	add_test(NAME paths COMMAND paths-test)
+endif()

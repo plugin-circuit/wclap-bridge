@@ -59,20 +59,6 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Run tests (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          cd build
-          ctest --output-on-failure
-
-      - name: Run tests (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          # Copy wasmtime.dll to test executable directory
-          Copy-Item build\_deps\wasmtime-c-api-src\lib\wasmtime.dll build\Release\ -ErrorAction SilentlyContinue
-          cd build
-          ctest --output-on-failure -C Release
-
       - name: Build bridge plugin (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -164,7 +150,21 @@ jobs:
           # without the test plugin it would pass, too, with next to nothing tested
           grep -q "wclap:studio.kx.distrho.Kars" validator.txt || { echo "The test plugin wasn't loaded"; exit 1; }
 
-      # last, so that a failure here doesn't hide the plugin's results
+      # The tests come last, so that a failure here doesn't hide the plugin's results
+      - name: Run tests (Unix)
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: |
+          cd build
+          ctest --verbose
+
+      - name: Run tests (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: |
+          # Copy wasmtime.dll to test executable directory
+          Copy-Item build\_deps\wasmtime-c-api-src\lib\wasmtime.dll build\Release\ -ErrorAction SilentlyContinue
+          cd build
+          ctest --verbose -C Release
+
       - name: Test the web view on its own
         if: ${{ !cancelled() }}
         timeout-minutes: 20

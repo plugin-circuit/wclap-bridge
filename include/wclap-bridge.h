@@ -7,6 +7,8 @@ extern "C" {
 #include <stdint.h>
 #endif
 
+// Every path in this API is UTF-8, on Windows too (not the user's code page).
+
 // 0 means no limit
 bool wclap_global_init(unsigned int timeLimitMs);
 // Like `wclap_global_init()`, with Wasmtime's compilation cache configured by the TOML file at `compileCacheConfig`
@@ -30,7 +32,6 @@ uint64_t wclap_audio_skipped_blocks();
 void wclap_set_pages_isolated(bool isolated);
 void wclap_global_deinit();
 
-// Paths are UTF-8 on every platform.
 // Opens a WCLAP, returning an opaque identifier (or null if there was an IO failure).  Even if it returns a non-null handle, you should immediately check `wclap_get_error()`
 void * wclap_open(const char *wclapDir);
 
