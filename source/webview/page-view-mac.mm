@@ -134,7 +134,10 @@ public:
 		const SEL background = NSSelectorFromString(@"_setDrawsBackground:");
 		if ([view respondsToSelector:background])
 			reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(view, background, NO);
-		requests.savingCancelled = [this](int click) { downloads.drop(click); };
+		requests.savingCancelled = [this](int click) {
+			checkLater(); // there may be some to tell of
+			return downloads.drop(click);
+		};
 		load();
 	}
 
@@ -259,7 +262,7 @@ private:
 		const bool isServed = core->isServed(text);
 		if (!isServed && !PageDownloads::isOurs(text) && requests.savesLeft(downloads.count()))
 			return WKNavigationActionPolicyDownload;
-		const PageFile wanted{core->takeDownloadName(text), requests.claim(downloads.count())};
+		const auto wanted = requests.claim(core->takeDownloadName(text), downloads.count());
 		if (!wanted.click) {
 			refuse(wanted.name);
 			return WKNavigationActionPolicyCancel;
@@ -340,12 +343,15 @@ private:
 		auto *text = whyNotSaved(target, error);
 		requests.tell([=, this] { tellUser(text); });
 	}
-	void tellUser(NSString *text) {
-		if (view.window || dialogs.message) message(PageDialogs::Kind::alert, text, nil, [](Answer) {});
-		else {
-			const auto page = core; // the host may close us in there
-			notice(*page, text);
+	// Whether we hear when the user closes it
+	bool tellUser(NSString *text) {
+		if (view.window || dialogs.message) {
+			message(PageDialogs::Kind::alert, text, nil, [](Answer) {});
+			return true;
 		}
+		const auto page = core; // the host may close us in there
+		notice(*page, text);
+		return false;
 	}
 	// Without a window of ours: the system shows it, and nobody waits for it
 	static void notice(const PageCore &page, NSString *text) {
@@ -392,7 +398,7 @@ private:
 				              }];
 		if (requests.hasRefused())
 			requests.tellRefused([this](const std::string &name, int more) {
-				tellUser(string(core->notAskedToSave(name, more)));
+				return tellUser(string(core->notAskedToSave(name, more)));
 			}); // may close us
 	}
 	API_AVAILABLE(macos(11.3)) void save(WKDownload *download, NSString *suggested, void (^handler)(NSURL *)) {
@@ -472,9 +478,10 @@ private:
 		const std::function<void(std::filesystem::path)> answer = [handler](std::filesystem::path file) {
 			handler(file.empty() ? nil : fileUrl(file));
 		};
-		if (const int click = wanted.click ? wanted.click : requests.claim(downloads.count()))
+		const auto file = wanted.click ? wanted : requests.claim(wanted.name, downloads.count());
+		if (file.click)
 			return requests.saveFor(
-			    click, [=, this, name = wanted.name] { showSavePanel(string(name), answer); }, [=] { answer({}); });
+			    file, [=, this, name = file.name] { showSavePanel(string(name), answer); }, [=] { answer({}); });
 		answer({});
 		refuse(wanted.name);
 	}

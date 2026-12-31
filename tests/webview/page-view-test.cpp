@@ -209,7 +209,9 @@ void testLimits() {
 	const std::function<void(Text)> text = [](const auto &) {};
 	{
 		PageRequests r;
-		check(!r.allows(Ask::link, at(0)) && !r.allows(Ask::openFiles, at(0)) && !r.save([] {}, [] {}),
+		check(!r.allows(Ask::link, at(0)) && !r.allows(Ask::openFiles, at(0)) &&
+		          !r.save(
+		              "", [] {}, [] {}),
 		    "without the user's input no link, no file dialog");
 		r.userInput(at(1));
 		check(r.allows(Ask::link, at(2)) && !r.allows(Ask::link, at(2)), "one for each input");
@@ -234,6 +236,7 @@ void testLimits() {
 		std::vector<std::function<void(fs::path)>> dialogs;
 		const auto save = [&](char name) {
 			return r.save(
+			    {name},
 			    [&, name] {
 				    did += name;
 				    dialogs.push_back(r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})));
@@ -243,11 +246,17 @@ void testLimits() {
 		const auto refuse = [&](const std::string &name) { r.refuse(name); };
 		const auto notice = [&] { // as a view does it, a moment later
 			if (r.hasRefused())
-				r.tellRefused(
-				    [&](const std::string &name, int more) { did += "!" + name + "+" + std::to_string(more); });
+				r.tellRefused([&](const std::string &name, int more) {
+					did += "!" + name + "+" + std::to_string(more);
+					r.add(Ask::alert, text)("");
+					return true;
+				});
 		};
 		int cancelled = 0;
-		r.savingCancelled = [&](int) { ++cancelled; };
+		r.savingCancelled = [&](int) {
+			++cancelled;
+			return std::vector<std::string>{};
+		};
 		r.userInput(at(0));
 		check(r.allows(Ask::link, at(0)) && save('a') && save('b') && save('c'), "a link and three files");
 		same(did, "a", "their dialogs come one after the other");
@@ -274,6 +283,7 @@ void testLimits() {
 		std::vector<std::function<void(fs::path)>> dialogs;
 		const auto save = [&](PageRequests::Clock::time_point when) {
 			return r.save(
+			    "",
 			    [&] { dialogs.push_back(r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {}))); },
 			    [] {}, when);
 		};
@@ -296,9 +306,9 @@ void testLimits() {
 		const auto message = [&](Text answer) { r.add(Ask::message, text)(std::move(answer)); };
 		int taken = 0;
 		r.userInput(after(5));
-		while (r.claim(0, after(5))) ++taken;
+		while (r.claim("", 0, after(5)).click) ++taken;
 		r.userInputEnds(after(6));
-		check(taken == 8 && !r.claim(0, after(6)), "a click is one input, not two");
+		check(taken == 8 && !r.claim("", 0, after(6)).click, "a click is one input, not two");
 		r.userInput(after(7)), r.userInputEnds(after(20));
 		check(r.savesLeft(0, after(79)) == 8 && r.savesLeft(0, after(81)) == 0, "a minute to make the files");
 		check(r.savesLeft(5, after(79)) == 3 && r.savesLeft(9, after(79)) == 0, "less those that are on their way");
@@ -314,6 +324,7 @@ void testLimits() {
 		std::vector<std::function<void(fs::path)>> dialogs;
 		const auto save = [&](char name) {
 			return r.save(
+			    {name},
 			    [&, name] {
 				    did += name;
 				    dialogs.push_back(r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})));
@@ -330,15 +341,22 @@ void testLimits() {
 		dialogs[1]("file");
 		check(r.savesLeft(0, PageRequests::Clock::now() + std::chrono::milliseconds(1100)) > 0,
 		    "the first click's may come");
+		std::string told;
+		const auto tell = [&](const std::string &name, int more) {
+			told = name + std::to_string(more);
+			return false;
+		};
+		check(r.hasRefused(), "one that may be the first click's is told of");
 		r.refuse("a");
-		check(r.hasRefused(), "or is told of, if it is too early");
+		r.tellRefused(tell);
+		same(told, "c1", "and one that comes too early");
 		int cancelled = 0;
 		PageRequests nag;
 		for (int i = 0; i < 100; ++i) nag.userInput(start);
 		std::function<void(fs::path)> answer;
 		const auto show = [&] { answer = nag.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})); };
 		for (int i = 0; i < 100; ++i) {
-			if (!nag.save(show, [] {}, start + std::chrono::seconds(5))) break;
+			if (!nag.save("", show, [] {}, start + std::chrono::seconds(5))) break;
 			answer("");
 			++cancelled;
 		}
@@ -352,17 +370,53 @@ void testLimits() {
 		r.userInput(now);
 		std::function<void(fs::path)> answer;
 		const auto show = [&] { answer = r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})); };
-		check(r.save(show, [] {}), "the second click's file");
+		check(r.save("", show, [] {}), "the second click's file");
 		r.refuse("during");
 		answer("");
 		check(r.hasRefused(), "a late file beside a dialog is told of, though that is cancelled");
 		PageRequests one;
 		one.userInput(now);
 		const auto only = [&] { answer = one.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})); };
-		check(one.save(only, [] {}), "a file");
+		check(one.save("", only, [] {}), "a file");
 		answer("");
 		one.refuse("rest");
 		check(!one.waitsRefused(), "the cancelled click's own files need no message");
+	}
+	{ // two exports that both finish after the second click
+		const auto now = [](int seconds) { return PageRequests::Clock::now() + std::chrono::seconds(seconds); };
+		PageRequests r;
+		PageDownloads d;
+		r.savingCancelled = [&](int click) { return d.drop(click); };
+		std::vector<std::function<void(fs::path)>> dialogs;
+		const auto show = [&] {
+			dialogs.push_back(r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})));
+		};
+		r.userInput(), r.userInput();
+		check(r.save("a", show, [] {}) && r.save("b", show, [] {}), "both may");
+		d.clicked("blob:c", r.claim("c"));
+		dialogs[0]("");
+		std::string told;
+		if (r.hasRefused())
+			r.tellRefused([&](const std::string &name, int more) {
+				told = name + std::to_string(more);
+				return false;
+			});
+		same(told, "b1", "the first is cancelled: the user hears of the others");
+		check(dialogs.size() == 1 && !d.count(), "which don't come");
+		check(!r.hasRefused(now(3600)), "a message of the system: no other without input");
+		r.refuse("d");
+		check(!r.hasRefused(now(3600)), "for new files neither");
+		r.userInput(now(3600));
+		check(r.hasRefused(now(3600)), "then they are told of");
+		PageRequests one;
+		one.userInput();
+		const auto only = [&] {
+			dialogs.push_back(one.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})));
+		};
+		check(one.save("a", only, [] {}) && one.save("b", only, [] {}), "two files of one click");
+		one.userInput(); // too late to be of this one
+		dialogs.back()("");
+		check(!one.waitsRefused(), "cancelled together");
 	}
 	{ // messages again and again
 		PageRequests r;
@@ -373,6 +427,7 @@ void testLimits() {
 			r.tellRefused([&](const std::string &name, int more) {
 				told.push_back(name + std::to_string(more));
 				r.add(Ask::alert, text)("");
+				return true;
 			});
 			return true;
 		};
@@ -389,6 +444,7 @@ void testLimits() {
 		std::string did;
 		const auto save = [&](char name) {
 			return r.save(
+			    {name},
 			    [&, name] {
 				    did += name;
 				    r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {}));
@@ -988,8 +1044,8 @@ void testDialogs(bool canReplaceFileDialog) {
 		harness::pump(500);
 		check(open.size() == 1, "cancelling one drops the others", std::to_string(open.size()));
 		harness::pump(6000);
-		check(open.size() == 1 && asked.size() == before, "nor are they asked for or told of later",
-		    asked.empty() ? "" : asked.back());
+		check(open.size() == 1 && asked.size() == before + 1 && asked.back().find("wasn't saved") != std::string::npos,
+		    "they don't come later, but may be an earlier click's: said once", asked.empty() ? "" : asked.back());
 		several.clickOnly(downloads({{"c", blob("c")}}));
 		check(waitFor([&] { return open.size() == 2; }, 5000), "the next click works");
 		if (open.size() == 2) open[1].second({});
@@ -1180,6 +1236,34 @@ void testDialogs(bool canReplaceFileDialog) {
 			if (open.size() > before) open.back().second({});
 			harness::pump(1100);
 		}
+	}
+	{ // two exports, both done after the second click
+		Page both;
+		both.options.dialogs = dialogs;
+		std::vector<std::function<void(fs::path)>> open;
+		both.options.dialogs.saveFile = [&](const std::string &, std::function<void(fs::path)> done) {
+			open.push_back(std::move(done));
+		};
+		both.open();
+		both.view->attach(parent);
+		both.view->setVisible(true);
+		asked.clear();
+		both.clickOnly("0");
+		both.clickOnly(downloads({{"a", blob("x")}}) + ";" + downloads({{"b", blob("x")}}));
+		waitFor([&] { return !open.empty(); }, 5000);
+		harness::pump(1000);
+		if (!open.empty()) open[0]({});
+		check(waitFor([&] { return !asked.empty(); }, 5000) && asked[0].find("wasn't saved") != std::string::npos,
+		    "one is cancelled, and the user hears of the other", asked.empty() ? "" : asked[0]);
+	}
+	if (harness::noticesWithoutWindow()) {
+		Page alone;
+		alone.open();
+		for (int i = 0; i < 8; ++i) harness::run(*alone.view, downloads({{"n", blob("x")}})), harness::pump(1000);
+		check(alone.notices->size() == 1, "one message of the system without input",
+		    std::to_string(alone.notices->size()));
+		harness::input(*alone.view);
+		check(waitFor([&] { return alone.notices->size() == 2; }, 7000), "and the next after some");
 	}
 	for (const bool isRefused : {true, false}) { // the host closes the view when it hears of a file that isn't saved
 		Page closing;

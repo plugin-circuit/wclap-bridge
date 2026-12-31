@@ -151,7 +151,10 @@ public:
 		    view, "script-dialog", +[](WebKitWebView *, WebKitScriptDialog *dialog, LinuxPageView *self) -> gboolean {
 			    return self->ask(dialog);
 		    });
-		requests.savingCancelled = [this](int click) { downloads.drop(click); };
+		requests.savingCancelled = [this](int click) {
+			checkLater(); // there may be some to tell of
+			return downloads.drop(click);
+		};
 		gtk_widget_show(GTK_WIDGET(view));
 		load();
 	}
@@ -370,7 +373,7 @@ private:
 		if (core->isDownload(url)) {
 			const bool served = core->isServed(url); // WebKit's downloads know nothing of our scheme
 			if (served || PageDownloads::isOurs(url)) {
-				const PageFile wanted{core->takeDownloadName(url), requests.claim(downloads.count())};
+				const auto wanted = requests.claim(core->takeDownloadName(url), downloads.count());
 				const bool ignore = served || !wanted.click;
 				if (ignore) webkit_policy_decision_ignore(decision);
 				if (!wanted.click) refuse(wanted.name);
@@ -482,6 +485,7 @@ private:
 		if (requests.hasRefused())
 			requests.tellRefused([this](const std::string &name, int more) {
 				showAlert(core->notAskedToSave(name, more));
+				return true;
 			}); // may close us
 	}
 	static std::string addressOf(WebKitDownload *download) {
@@ -557,9 +561,10 @@ private:
 	}
 
 	void saveFile(const PageFile &wanted, std::function<void(std::filesystem::path)> answer) {
-		if (const int click = wanted.click ? wanted.click : requests.claim(downloads.count()))
+		const auto file = wanted.click ? wanted : requests.claim(wanted.name, downloads.count());
+		if (file.click)
 			return requests.saveFor(
-			    click, [=, this, name = wanted.name] { showSaveDialog(name, answer); }, [=] { answer({}); });
+			    file, [=, this, name = file.name] { showSaveDialog(name, answer); }, [=] { answer({}); });
 		answer({});
 		refuse(wanted.name);
 	}

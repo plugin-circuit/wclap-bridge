@@ -118,6 +118,10 @@ public:
 		if (!window) return;
 		SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
 		core->unusedKey = [this](bool down, int key, int modifiers) { unusedKey(down, key, modifiers); };
+		requests.savingCancelled = [this](int) {
+			SetTimer(window, kRefused, PageDownloads::again, nullptr); // there may be some to tell of
+			return std::vector<std::string>{};
+		};
 		core->userInput = [this](bool ends) {
 			if (!isUserHere()) return;
 			if (ends) requests.userInputEnds();
@@ -547,7 +551,7 @@ private:
 			else download->put_ResultFilePath(file.c_str());
 			deferral->Complete();
 		};
-		if (requests.save([=, this] { showSaveDialog(name, answer); }, [=] { answer({}); })) return;
+		if (requests.save(name, [=, this] { showSaveDialog(name, answer); }, [=] { answer({}); })) return;
 		answer({});
 		requests.refuse(name);
 		waitForRefused(); // there may be more
@@ -561,6 +565,7 @@ private:
 		requests.tellRefused([this](const std::string &name, int more) {
 			showMessage(PageDialogs::Kind::alert, core->notAskedToSave(name, more), "",
 			    requests.add<Answer>(Ask::alert, [](Answer) {}));
+			return true;
 		});
 	}
 	void showSaveDialog(const std::string &name, std::function<void(std::filesystem::path)> answer) {
