@@ -167,6 +167,7 @@ struct WclapModuleBase {
 	// Other constants
 	Pointer<const char> wclapPortMonoPtr, wclapPortStereoPtr, wclapPortSurroundPtr, wclapPortAmbisonicPtr, wclapPortOtherPtr;
 	Pointer<const char> translatePortType(const char *portType) {
+		if (!portType) return wclapPortOtherPtr; // the host doesn't say
 		if (!std::strcmp(portType, CLAP_PORT_MONO)) {
 			return wclapPortMonoPtr;
 		} else if (!std::strcmp(portType, CLAP_PORT_STEREO)) {

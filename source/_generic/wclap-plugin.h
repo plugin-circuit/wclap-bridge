@@ -1107,8 +1107,11 @@ private:
 		}
 		return "(unknown WCLAP port type)";
 	}
-	void copyName(char *to, const char *from) {
-		for (size_t i = 0; i < CLAP_NAME_SIZE; ++i) to[i] = from[i];
+	// Always ends in a zero
+	template<size_t size>
+	static void copyText(char (&to)[size], const char (&from)[size]) {
+		std::memcpy(to, from, size);
+		to[size - 1] = 0;
 	}
 	template<typename V>
 	void copy(V *to, V *from, size_t count) {
@@ -1161,7 +1164,7 @@ private:
 			.main_output_channel_count=wConfig.main_output_channel_count,
 			.main_output_port_type=translateWclapPortType(scoped.instance, wConfig.main_output_port_type),
 		};
-		copyName(config->name, wConfig.name);
+		copyText(config->name, wConfig.name);
 		return true;
 	}
 	bool audioPortsConfig_select(uint32_t config_id) {
@@ -1186,7 +1189,7 @@ private:
 			.port_type=translateWclapPortType(*mainThread, wclapInfo.port_type),
 			.in_place_pair=wclapInfo.in_place_pair
 		};
-		copyName(info->name, wclapInfo.name);
+		copyText(info->name, wclapInfo.name);
 		return true;
 	}
 
@@ -1208,7 +1211,7 @@ private:
 			.port_type=translateWclapPortType(*mainThread, wclapInfo.port_type),
 			.in_place_pair=wclapInfo.in_place_pair
 		};
-		copyName(info->name, wclapInfo.name);
+		copyText(info->name, wclapInfo.name);
 		return result;
 	}
 
@@ -1227,11 +1230,11 @@ private:
 				.port_type=module.translatePortType(request.port_type),
 				.port_details={0}
 			};
-			if (!std::strcmp(request.port_type, CLAP_PORT_SURROUND) && request.port_details) {
+			if (request.port_type && request.port_details && !std::strcmp(request.port_type, CLAP_PORT_SURROUND)) {
 				auto channelMapPtr = scoped.array<uint8_t>(request.channel_count);
 				scoped.instance.setArray(channelMapPtr, (const uint8_t *)request.port_details, request.channel_count);
 				wRequest.port_details = channelMapPtr.cast<const void>();
-			} else if (!std::strcmp(request.port_type, CLAP_PORT_AMBISONIC) && request.port_details) {
+			} else if (request.port_type && request.port_details && !std::strcmp(request.port_type, CLAP_PORT_AMBISONIC)) {
 				auto &info = *(const clap_ambisonic_config *)request.port_details;
 				auto infoPtr = scoped.copyAcross(wclap_ambisonic_config{info.ordering, info.normalization});
 				wRequest.port_details = infoPtr.cast<const void>();
@@ -1256,6 +1259,7 @@ private:
 	std::string pageStart() {
 		std::string uri(2048, 0);
 		auto length = webview_get_uri(uri.data(), uint32_t(uri.size()));
+		if (length > kLongestPageStart) return {};
 		if (length > int32_t(uri.size())) { // cut off
 			uri.resize(size_t(length));
 			length = webview_get_uri(uri.data(), uint32_t(uri.size()));
@@ -1425,7 +1429,7 @@ private:
 			.key=wName.key,
 			.channel=wName.channel
 		};
-		copyName(note_name->name, wName.name);
+		copyText(note_name->name, wName.name);
 		return true;
 	}
 
@@ -1445,7 +1449,7 @@ private:
 			.preferred_dialect=wclapInfo.preferred_dialect,
 			.name="",
 		};
-		copyName(info->name, wclapInfo.name);
+		copyText(info->name, wclapInfo.name);
 		return result;
 	}
 
@@ -1492,8 +1496,8 @@ private:
 			.max_value=wclapInfo.max_value,
 			.default_value=wclapInfo.default_value
 		};
-		copyName(info->name, wclapInfo.name);
-		copy(info->module, wclapInfo.module, CLAP_PATH_SIZE);
+		copyText(info->name, wclapInfo.name);
+		copyText(info->module, wclapInfo.module);
 		
 		return result;
 	}
@@ -1508,7 +1512,9 @@ private:
 		auto scoped = module.arenaPool.scoped();
 		auto wclapText = scoped.array<char>(textCapacity);
 		auto result = mainThread->call(paramsExt[&wclap_plugin_params::value_to_text], ptr, paramId, value, wclapText, textCapacity);
-		mainThread->getArray(wclapText, text, textCapacity);
+		if (!textCapacity) return result;
+		const bool isThere = mainThread->getArray(wclapText, text, textCapacity);
+		text[isThere ? textCapacity - 1 : 0] = 0;
 		return result;
 	}
 	bool params_text_to_value(clap_id paramId, const char *text, double *value) {
@@ -1593,8 +1599,8 @@ private:
 			.param_ids={},
 			.is_for_preset=wPage.is_for_preset
 		};
-		copyName(page->section_name, wPage.section_name);
-		copyName(page->page_name, wPage.page_name);
+		copyText(page->section_name, wPage.section_name);
+		copyText(page->page_name, wPage.page_name);
 		copy(page->param_ids, wPage.param_ids, CLAP_REMOTE_CONTROLS_COUNT);
 		return true;
 	}
@@ -1712,14 +1718,14 @@ private:
 		auto uriPtr = scoped.array<char>(uriCapacity);
 		auto result = mainThread->call(webviewExt[&wclap_plugin_webview::get_uri], ptr, uriPtr, uriCapacity);
 		if (!uri || result <= 0 || result > int64_t(uriCapacity)) return result;
-		mainThread->getArray(uriPtr, uri, uriCapacity);
+		if (!mainThread->getArray(uriPtr, uri, uriCapacity)) return 0;
 		if (uri[result - 1] != 0) {
 			// Complain, but also try to fix it
 			std::cerr << "WCLAP clap_plugin_webview.get_uri() length didn't include NULL terminator. Extending by 1 char." << std::endl;
 			if (uint32_t(result) == uriCapacity) return result + 1; // no room for it
 			uri[result++] = 0;
 		}
-		if (std::string_view(uri, 5) == "file:") {
+		if (std::string_view(uri, size_t(result) - 1).substr(0, 5) == "file:") {
 			wasFileUri = true;
 			// Strip all but one leading `/`
 			auto *path = uri + 5, *pathEnd = uri + (result - 1);
@@ -1770,7 +1776,10 @@ private:
 		std::unique_lock<std::recursive_mutex> lock{hostStreamsMutex};
 		hostOstream = ostream;
 		auto result = mainThread->call(webviewExt[&wclap_plugin_webview::get_resource], ptr, pathPtr, mimePtr, mimeCapacity, streamPtr);
-		mainThread->getArray(mimePtr, mime, mimeCapacity);
+		if (mimeCapacity) {
+			const bool isThere = mainThread->getArray(mimePtr, mime, mimeCapacity);
+			mime[isThere ? mimeCapacity - 1 : 0] = 0;
+		}
 		hostOstream = nullptr;
 		return result;
 	}
