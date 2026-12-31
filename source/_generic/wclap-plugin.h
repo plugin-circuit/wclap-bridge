@@ -4,6 +4,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <thread>
+#include <utility>
 #include <vector>
 #include "../realtime-lock.h"
 #include "../dropout-concealer.h"
@@ -29,7 +31,7 @@ struct Plugin {
 	Instance *audioThread; // either our dedicated audio thread, or the main (single) thread again
 	// Threaded WCLAP with the thread-attach shim: `audioThread` is set up as a thread of the module (own stack, TLS,
 	// host functions), and runs `process` too, so the audio thread never waits for the main instance
-	bool audioAttached = false;
+	std::atomic<bool> audioAttached{false}; // written by the main thread, before and after all processing
 	WclapModuleBase::AudioAttachment audioAttachment;
 	uint32_t pluginListIndex;
 	std::atomic<bool> destroyCalled = false;
@@ -193,11 +195,31 @@ struct Plugin {
 	}
 	std::vector<Pointer<const wclap_event_header>> inputEvents;
 	const clap_output_events *hostOutputEvents = nullptr;
+	// An attached plugin's events are there for the thread that called it, as long as it runs, and for reading also in
+	// the host's thread pool, which that thread waits for. Not for the module's own threads.
+	static inline thread_local const Plugin *poolPlugin = nullptr;
+	bool hasEvents() const {
+		return module.pluginList.isCaller(pluginListIndex);
+	}
+	struct EventsTurn {
+		Plugin &plugin;
+		EventsTurn(Plugin &plugin, const clap_output_events *out) : plugin(plugin) {
+			plugin.hostOutputEvents = out;
+			plugin.module.pluginList.setCaller(plugin.pluginListIndex, std::this_thread::get_id());
+		}
+		EventsTurn(const EventsTurn &) = delete;
+		~EventsTurn() {
+			plugin.module.pluginList.setCaller(plugin.pluginListIndex, {});
+			plugin.hostOutputEvents = nullptr;
+		}
+	};
 	uint32_t inputEventsSize() {
+		if (audioAttached && !hasEvents() && poolPlugin != this) return 0;
 		auto lock = eventsLockUnlessAttached();
 		return uint32_t(inputEvents.size());
 	}
 	Pointer<const wclap_event_header> inputEventsGet(uint32_t index) {
+		if (audioAttached && !hasEvents() && poolPlugin != this) return {0};
 		auto lock = eventsLockUnlessAttached();
 		if (index < inputEvents.size()) return inputEvents[index];
 		return {0};
@@ -257,23 +279,38 @@ struct Plugin {
 			inputEvents.push_back(wSysexPtr.cast<const wclap_event_header>());
 		}
 	}
+	// Its header is read once: what was checked is what the host gets
+	template<class NativeEvent>
+	bool pushEvent(const clap_event_header &header, Pointer<const wclap_event_header> event) {
+		NativeEvent nativeEvent{};
+		if (!audioThread->getArray(event.cast<unsigned char>(), (unsigned char *)&nativeEvent, sizeof(nativeEvent))) return false;
+		return pushEvent(header, nativeEvent);
+	}
+	template<class NativeEvent>
+	bool pushEvent(const clap_event_header &header, NativeEvent &nativeEvent) {
+		nativeEvent.header = header;
+		nativeEvent.header.size = sizeof(nativeEvent);
+		return hostOutputEvents->try_push(hostOutputEvents, &nativeEvent.header);
+	}
 	bool outputEventsTryPush(Pointer<const wclap_event_header> event) {
+		if (audioAttached && !hasEvents()) return false;
 		auto lock = eventsLockUnlessAttached();
 		if (!hostOutputEvents) return false;
-		auto eventHeader = audioThread->get(event);
-		if (eventHeader.space_id != CLAP_CORE_EVENT_SPACE_ID) return false;
+		const auto wHeader = audioThread->get(event);
+		if (wHeader.space_id != CLAP_CORE_EVENT_SPACE_ID) return false;
+		const clap_event_header header{
+			.size=wHeader.size,
+			.time=wHeader.time,
+			.space_id=wHeader.space_id,
+			.type=wHeader.type,
+			.flags=wHeader.flags
+		};
 
-		if (eventHeader.type < 4) {
-			clap_event_note nativeEvent;
-			audioThread->getArray(event.cast<unsigned char>(), (unsigned char *)&nativeEvent, sizeof(nativeEvent));
-			nativeEvent.header.size = sizeof(nativeEvent);
-			return hostOutputEvents->try_push(hostOutputEvents, &nativeEvent.header);
-		} else if (eventHeader.type == 4) {
-			clap_event_note_expression nativeEvent;
-			audioThread->getArray(event.cast<unsigned char>(), (unsigned char *)&nativeEvent, sizeof(nativeEvent));
-			nativeEvent.header.size = sizeof(nativeEvent);
-			return hostOutputEvents->try_push(hostOutputEvents, &nativeEvent.header);
-		} else if (eventHeader.type == 5 || eventHeader.type == 6) {
+		if (header.type < 4) {
+			return pushEvent<clap_event_note>(header, event);
+		} else if (header.type == 4) {
+			return pushEvent<clap_event_note_expression>(header, event);
+		} else if (header.type == 5 || header.type == 6) {
 			// Again, treat `wclap_event_param_mod` as `wclap_event_param_value`
 			auto wEvent = audioThread->get(event.cast<const wclap_event_param_value>());
 
@@ -284,7 +321,7 @@ struct Plugin {
 			}
 
 			clap_event_param_value nativeEvent{
-				.header=*(clap_event_header *)&wEvent.header,
+				.header=header,
 				.param_id=wEvent.param_id,
 				.cookie=cookie,
 				.note_id=wEvent.note_id,
@@ -293,41 +330,27 @@ struct Plugin {
 				.key=wEvent.key,
 				.value=wEvent.value
 			};
-			nativeEvent.header.size = sizeof(nativeEvent);
-			return hostOutputEvents->try_push(hostOutputEvents, &nativeEvent.header);
-		} else if (eventHeader.type == 7 || eventHeader.type == 8) {
-			clap_event_param_gesture nativeEvent;
-			audioThread->getArray(event.cast<unsigned char>(), (unsigned char *)&nativeEvent, sizeof(nativeEvent));
-			nativeEvent.header.size = sizeof(nativeEvent);
-			return hostOutputEvents->try_push(hostOutputEvents, &nativeEvent.header);
-		} else if (eventHeader.type == 9) {
-			clap_event_transport nativeEvent;
-			audioThread->getArray(event.cast<unsigned char>(), (unsigned char *)&nativeEvent, sizeof(nativeEvent));
-			nativeEvent.header.size = sizeof(nativeEvent);
-			return hostOutputEvents->try_push(hostOutputEvents, &nativeEvent.header);
-		} else if (eventHeader.type == 10) {
-			clap_event_midi nativeEvent;
-			audioThread->getArray(event.cast<unsigned char>(), (unsigned char *)&nativeEvent, sizeof(nativeEvent));
-			nativeEvent.header.size = sizeof(nativeEvent);
-			return hostOutputEvents->try_push(hostOutputEvents, &nativeEvent.header);
-		} else if (eventHeader.type == 11) {
+			return pushEvent(header, nativeEvent);
+		} else if (header.type == 7 || header.type == 8) {
+			return pushEvent<clap_event_param_gesture>(header, event);
+		} else if (header.type == 9) {
+			return pushEvent<clap_event_transport>(header, event);
+		} else if (header.type == 10) {
+			return pushEvent<clap_event_midi>(header, event);
+		} else if (header.type == 11) {
 			auto wEvent = audioThread->get(event.cast<const wclap_event_midi_sysex>());
-			if (wEvent.size > 1024) return false; // too big, and we don't want to allocate here
 			uint8_t buffer[1024];
-			audioThread->getArray(wEvent.buffer, buffer, wEvent.size);
+			if (wEvent.size > sizeof(buffer)) return false; // too big, and we don't want to allocate here
+			if (!audioThread->getArray(wEvent.buffer, buffer, wEvent.size)) return false;
 			clap_event_midi_sysex nativeEvent{
-				.header=*(clap_event_header *)&wEvent.header,
+				.header=header,
 				.port_index=wEvent.port_index,
 				.buffer=buffer,
 				.size=wEvent.size
 			};
-			nativeEvent.header.size = sizeof(nativeEvent);
-			return hostOutputEvents->try_push(hostOutputEvents, &nativeEvent.header);
-		} else if (eventHeader.type == 12) {
-			clap_event_midi2 nativeEvent;
-			audioThread->getArray(event.cast<unsigned char>(), (unsigned char *)&nativeEvent, sizeof(nativeEvent));
-			nativeEvent.header.size = sizeof(nativeEvent);
-			return hostOutputEvents->try_push(hostOutputEvents, &nativeEvent.header);
+			return pushEvent(header, nativeEvent);
+		} else if (header.type == 12) {
+			return pushEvent<clap_event_midi2>(header, event);
 		}
 		return false;
 	}
@@ -581,7 +604,6 @@ private:
 		for (uint32_t i = 0; i < count; ++i) {
 			tryCopyInputEvent(scoped, eventsIn->get(eventsIn, i));
 		}
-		hostOutputEvents = process->out_events;
 
 		// The process structure
 		wclap_process wProcess{
@@ -640,10 +662,11 @@ private:
 
 		// Ready - copy the process structure across and call
 		auto processPtr = scoped.copyAcross(wProcess);
-		auto resultCode = audioProcess(ptr, processPtr);
+		const auto resultCode = [&] {
+			EventsTurn turn{*this, process->out_events};
+			return audioProcess(ptr, processPtr);
+		}();
 
-		// Events cleanup
-		hostOutputEvents = nullptr;
 		// Copy back output buffers
 		for (uint32_t portIndex = 0; portIndex < wProcess.audio_outputs_count; ++portIndex) {
 			auto &buffer = process->audio_outputs[portIndex];
@@ -767,11 +790,10 @@ private:
 		for (uint32_t i = 0; i < count; ++i) {
 			tryCopyInputEvent(scoped, eventsIn->get(eventsIn, i));
 		}
-		hostOutputEvents = process->out_events;
-
-		auto resultCode = audioProcess(ptr, processPtr);
-
-		hostOutputEvents = nullptr;
+		const auto resultCode = [&] {
+			EventsTurn turn{*this, process->out_events};
+			return audioProcess(ptr, processPtr);
+		}();
 		for (uint32_t portIndex = 0; portIndex < wProcess.audio_outputs_count; ++portIndex) {
 			auto &buffer = process->audio_outputs[portIndex];
 			auto wBuffer = audioThread->get(wProcess.audio_outputs, portIndex);
@@ -1459,11 +1481,8 @@ private:
 		for (uint32_t i = 0; i < count; ++i) {
 			tryCopyInputEvent(scoped, eventsIn->get(eventsIn, i));
 		}
-		hostOutputEvents = eventsOut;
-
+		EventsTurn turn{*this, eventsOut};
 		mainFlush(ptr, inEvents, outEvents);
-
-		hostOutputEvents = nullptr;
 	}
 	void paramsFlushAttached(const clap_input_events *eventsIn, const clap_output_events *eventsOut) {
 		if (eventsInUse.exchange(true, std::memory_order_acquire)) { // `process` at the same time: CLAP forbids it
@@ -1485,9 +1504,10 @@ private:
 		for (uint32_t i = 0; i < count; ++i) {
 			tryCopyInputEvent(scoped, eventsIn->get(eventsIn, i));
 		}
-		hostOutputEvents = eventsOut;
-		audioFlush(ptr, inEvents, outEvents);
-		hostOutputEvents = nullptr;
+		{
+			EventsTurn turn{*this, eventsOut};
+			audioFlush(ptr, inEvents, outEvents);
+		}
 		eventsInUse.store(false, std::memory_order_release);
 	}
 
@@ -1597,7 +1617,9 @@ private:
 
 	Pointer<const wclap_plugin_thread_pool> threadPoolExt;
 	void threadPool_exec(uint32_t task_index) {
-		return poolExec(ptr, task_index);
+		auto *outer = std::exchange(poolPlugin, this);
+		poolExec(ptr, task_index);
+		poolPlugin = outer;
 	}
 
 	Pointer<const wclap_plugin_timer_support> timerSupportExt;
