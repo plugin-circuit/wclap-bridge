@@ -192,8 +192,12 @@ void testCore() {
 	same(core->takeDownloadName("blob:950"), "n950", "but the names of more than can be saved");
 	same(core->takeDownloadName("blob:950", "/tmp/.other"), "other", "else the web view's, cleaned as well");
 	same(core->takeDownloadName("blob:950"), "download", "else any");
-	same(core->notAskedToSave("a", 0).substr(0, 24), std::string{"\"a\" from id.a wasn't saved"}.substr(0, 24),
+	same(core->notAskedToSave("a", 0, false).substr(0, 24), std::string{"\"a\" from id.a wasn't saved"}.substr(0, 24),
 	    "not saved");
+	same(core->notAskedToSave("a", 3, true),
+	    "\"a\" and 3 more from id.a weren't saved either. If you still want them, export again.", "after a cancel");
+	same(core->notAskedToSave("a", 0, true), "\"a\" from id.a wasn't saved either. If you still want it, export again.",
+	    "one after a cancel");
 	check(PageCore::isExternal("HTTPS://a") && PageCore::isExternal("mailto:a@b") &&
 	          !PageCore::isExternal("file:///etc/passwd") && !PageCore::isExternal("javascript:1") &&
 	          !PageCore::isExternal("custom://x"),
@@ -246,7 +250,7 @@ void testLimits() {
 		const auto refuse = [&](const std::string &name) { r.refuse(name); };
 		const auto notice = [&] { // as a view does it, a moment later
 			if (r.hasRefused())
-				r.tellRefused([&](const std::string &name, int more) {
+				r.tellRefused([&](const std::string &name, int more, bool) {
 					did += "!" + name + "+" + std::to_string(more);
 					r.add(Ask::alert, text)("");
 					return true;
@@ -342,7 +346,7 @@ void testLimits() {
 		check(r.savesLeft(0, PageRequests::Clock::now() + std::chrono::milliseconds(1100)) > 0,
 		    "the first click's may come");
 		std::string told;
-		const auto tell = [&](const std::string &name, int more) {
+		const auto tell = [&](const std::string &name, int more, bool) {
 			told = name + std::to_string(more);
 			return false;
 		};
@@ -397,7 +401,7 @@ void testLimits() {
 		dialogs[0]("");
 		std::string told;
 		if (r.hasRefused())
-			r.tellRefused([&](const std::string &name, int more) {
+			r.tellRefused([&](const std::string &name, int more, bool) {
 				told = name + std::to_string(more);
 				return false;
 			});
@@ -418,13 +422,98 @@ void testLimits() {
 		dialogs.back()("");
 		check(!one.waitsRefused(), "cancelled together");
 	}
+	for (const bool knob : {false, true}) { // export A of two files, the second after B's click
+		PageRequests r;
+		const auto now = PageRequests::Clock::now();
+		std::vector<std::function<void(fs::path)>> dialogs;
+		const auto show = [&] {
+			dialogs.push_back(r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {})));
+		};
+		if (knob) r.userInput(now - std::chrono::seconds(30));
+		r.userInput(now);
+		check(r.save("a1", show, [] {}), "A's first");
+		r.userInput(now);
+		check(r.save("a2", show, [] {}), "A's second");
+		dialogs[0]("");
+		dialogs[1]("");
+		check(dialogs.size() == 2 && !r.waitsRefused(), "both cancelled: nothing to tell");
+		const auto later = now + std::chrono::seconds(5);
+		if (!r.save("b", show, [] {}, later)) r.refuse("b", later);
+		bool byCancel = false;
+		if (r.hasRefused(later))
+			r.tellRefused([&](const std::string &, int, bool cancelled) {
+				byCancel = cancelled;
+				return true;
+			});
+		check(dialogs.size() == 3 || byCancel, "B's file isn't lost without a word");
+	}
+	{ // any order of clicks, files and answers: never more is lost without a word than the user cancelled
+		unsigned seed = 7;
+		const auto random = [&](int n) {
+			seed = seed * 1103515245 + 12345;
+			return int((seed >> 16) % unsigned(n));
+		};
+		int bad = 0;
+		for (int run = 0; run < 50000; ++run) {
+			struct File {
+				int click;
+				bool isGone;
+			};
+			PageRequests r;
+			const auto now = PageRequests::Clock::now();
+			std::vector<File> files;
+			std::vector<std::pair<int, std::function<void(fs::path)>>> dialogs;
+			std::vector<bool> cancelled(20);
+			int clicks = 0, told = 0;
+			const auto tell = [&] {
+				if (r.hasRefused(now + std::chrono::hours(3)))
+					r.tellRefused([&](const std::string &, int more, bool) {
+						told += more + 1;
+						r.add(Ask::alert, text)("");
+						return true;
+					});
+			};
+			const auto answer = [&](bool save) {
+				if (dialogs.empty()) return;
+				const auto [file, reply] = dialogs.back();
+				dialogs.pop_back();
+				if (!save) cancelled[size_t(files[size_t(file)].click)] = true;
+				reply(save ? "file" : "");
+			};
+			const int steps = 6 + random(9);
+			for (int i = 0; i < steps; ++i) {
+				const int what = random(6);
+				if (what == 0) ++clicks, r.userInput(now);
+				else if (what == 4) answer(random(2));
+				else if (what == 5) tell();
+				else if (clicks) {
+					const auto file = files.size();
+					files.push_back({std::max(1, clicks - random(3)), false});
+					const auto show = [&, file] {
+						dialogs.push_back(
+						    {int(file), r.add(Ask::save, std::function<void(fs::path)>([](const fs::path &) {}))});
+					};
+					if (r.save("f", show, [&, file] { files[file].isGone = true; }, now)) continue;
+					files[file].isGone = true;
+					r.refuse("f", now);
+				}
+			}
+			for (int i = 0; i < 30; ++i) answer(true), tell();
+			int lost = -told;
+			for (const auto &file : files) lost += file.isGone && !cancelled[size_t(file.click)];
+			// those of a cancelled click may be told of, too
+			bad += lost > 0;
+			r.cancelAll();
+		}
+		check(!bad, "no order loses another click's file", std::to_string(bad));
+	}
 	{ // messages again and again
 		PageRequests r;
 		std::vector<std::string> told;
 		const auto now = PageRequests::Clock::now();
 		const auto notice = [&](double seconds) {
 			if (!r.hasRefused(now + std::chrono::milliseconds(int(seconds * 1000)))) return false;
-			r.tellRefused([&](const std::string &name, int more) {
+			r.tellRefused([&](const std::string &name, int more, bool) {
 				told.push_back(name + std::to_string(more));
 				r.add(Ask::alert, text)("");
 				return true;
@@ -1044,7 +1133,8 @@ void testDialogs(bool canReplaceFileDialog) {
 		harness::pump(500);
 		check(open.size() == 1, "cancelling one drops the others", std::to_string(open.size()));
 		harness::pump(6000);
-		check(open.size() == 1 && asked.size() == before + 1 && asked.back().find("wasn't saved") != std::string::npos,
+		check(open.size() == 1 && asked.size() == before + 1 &&
+		          asked.back().find("wasn't saved either") != std::string::npos,
 		    "they don't come later, but may be an earlier click's: said once", asked.empty() ? "" : asked.back());
 		several.clickOnly(downloads({{"c", blob("c")}}));
 		check(waitFor([&] { return open.size() == 2; }, 5000), "the next click works");
@@ -1253,7 +1343,8 @@ void testDialogs(bool canReplaceFileDialog) {
 		waitFor([&] { return !open.empty(); }, 5000);
 		harness::pump(1000);
 		if (!open.empty()) open[0]({});
-		check(waitFor([&] { return !asked.empty(); }, 5000) && asked[0].find("wasn't saved") != std::string::npos,
+		check(
+		    waitFor([&] { return !asked.empty(); }, 5000) && asked[0].find("wasn't saved either") != std::string::npos,
 		    "one is cancelled, and the user hears of the other", asked.empty() ? "" : asked[0]);
 	}
 	if (harness::noticesWithoutWindow()) {

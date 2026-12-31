@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, own-webview]
   pull_request:
     branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -14,6 +17,7 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -33,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake libwebkit2gtk-4.1-dev xvfb
+          sudo apt-get install -y build-essential cmake libwebkit2gtk-4.1-dev xvfb dbus
 
       - name: Configure (Unix)
         if: runner.os != 'Windows'
@@ -70,12 +74,14 @@ jobs:
           ctest --output-on-failure -C Release
 
       - name: Test the web view on its own
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
         shell: bash
         run: |
           cmake -S tests/webview -B build-webview -DCMAKE_BUILD_TYPE=Release
           cmake --build build-webview --config Release --parallel
-          if [ "$RUNNER_OS" = "Linux" ]; then run="xvfb-run -a"; fi
-          $run ctest --test-dir build-webview -C Release --output-on-failure
+          if [ "$RUNNER_OS" = "Linux" ]; then run="dbus-run-session xvfb-run -a"; fi
+          $run ctest --test-dir build-webview -C Release --verbose # says what was skipped
 
       - name: Build bridge plugin (Unix)
         if: runner.os != 'Windows'

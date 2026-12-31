@@ -397,8 +397,8 @@ private:
 					              follow(download, mine);
 				              }];
 		if (requests.hasRefused())
-			requests.tellRefused([this](const std::string &name, int more) {
-				return tellUser(string(core->notAskedToSave(name, more)));
+			requests.tellRefused([this](const std::string &name, int more, bool cancelled) {
+				return tellUser(string(core->notAskedToSave(name, more, cancelled)));
 			}); // may close us
 	}
 	API_AVAILABLE(macos(11.3)) void save(WKDownload *download, NSString *suggested, void (^handler)(NSURL *)) {

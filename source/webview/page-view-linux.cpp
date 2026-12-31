@@ -483,8 +483,8 @@ private:
 			g_object_unref(download); // WebKit keeps it until it is done
 		}
 		if (requests.hasRefused())
-			requests.tellRefused([this](const std::string &name, int more) {
-				showAlert(core->notAskedToSave(name, more));
+			requests.tellRefused([this](const std::string &name, int more, bool cancelled) {
+				showAlert(core->notAskedToSave(name, more, cancelled));
 				return true;
 			}); // may close us
 	}

@@ -409,11 +409,13 @@ std::string PageCore::takeDownloadName(std::string_view url, std::string_view su
 	return name.empty() ? "download" : name;
 }
 
-std::string PageCore::notAskedToSave(const std::string &fileName, int more) const {
+std::string PageCore::notAskedToSave(const std::string &fileName, int more, bool cancelled) const {
 	const auto &name = options.pluginName.empty() ? options.pluginId : options.pluginName;
-	return "\"" + pageDialogText(fileName, 100) + "\"" + (more ? " and " + std::to_string(more) + " more" : "") +
-	       " from " + pageDialogText(name, 100) + (more ? " weren't" : " wasn't") +
-	       " saved. Click in the plugin's window and export again, at most " +
+	const auto files = "\"" + pageDialogText(fileName, 100) + "\"" +
+	                   (more ? " and " + std::to_string(more) + " more" : "") + " from " + pageDialogText(name, 100) +
+	                   (more ? " weren't" : " wasn't") + " saved";
+	if (cancelled) return files + " either. If you still want " + (more ? "them" : "it") + ", export again.";
+	return files + ". Click in the plugin's window and export again, at most " +
 	       std::to_string(PageRequests::savesPerInput) +
 	       " files at once. If it takes over a minute, click there again meanwhile.";
 }

@@ -562,8 +562,8 @@ private:
 	void tellRefused() {
 		waitForRefused(); // for those after these, or if it is too early
 		if (!requests.hasRefused()) return;
-		requests.tellRefused([this](const std::string &name, int more) {
-			showMessage(PageDialogs::Kind::alert, core->notAskedToSave(name, more), "",
+		requests.tellRefused([this](const std::string &name, int more, bool cancelled) {
+			showMessage(PageDialogs::Kind::alert, core->notAskedToSave(name, more, cancelled), "",
 			    requests.add<Answer>(Ask::alert, [](Answer) {}));
 			return true;
 		});

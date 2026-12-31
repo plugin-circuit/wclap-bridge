@@ -78,7 +78,8 @@ public:
 	// For web views that don't download our own files: the name the page gave the link, or the file's
 	bool isDownload(std::string_view url) const; // one of the links last clicked is one, to this address
 	std::string takeDownloadName(std::string_view url, std::string_view suggested = {}); // for a file dialog
-	std::string notAskedToSave(const std::string &fileName, int more) const; // for the user, with `more` other files
+	// For the user, with `more` other files; `cancelled`: they went with one that the user has cancelled
+	std::string notAskedToSave(const std::string &fileName, int more, bool cancelled) const;
 	bool notice(const std::string &text) const; // see PageDialogs::notice. False: the system has to show it
 
 	bool queue(const void *data, size_t size);
@@ -244,19 +245,22 @@ public:
 		return file.click;
 	}
 	// A file that isn't saved. While there are any, the view asks hasRefused() every now and then, and if so, calls
-	// tellRefused(), whose `show` gets the first one's name and how many more there are.
+	// tellRefused(), whose `show` gets the first one's name, how many more there are, and whether all are missing
+	// because the user has cancelled one.
 	void refuse(const std::string &name, Clock::time_point now = Clock::now()) {
 		// Of which click it is matters if the user cancels that one: then it needs no message
 		const bool isSure = !clicks.empty() && isOnly(clicks.back().number);
-		if (isSure && clicks.back().isCancelled && now <= clicks.back().until) return;
-		addRefused(name, isSure ? clicks.back().number : 0);
+		const bool wasCancelled = !clicks.empty() && clicks.back().isCancelled && now <= clicks.back().until;
+		if (isSure && wasCancelled && clicks.back().isDone) return;
+		const bool isPause = savingRefused && now - *savingRefused < pauseAfterRefusal;
+		addRefused(name, isSure ? clicks.back().number : 0, wasCancelled || isPause);
 	}
 	bool waitsRefused() const { return refusedFiles > 0; }
 	bool hasRefused(Clock::time_point now = Clock::now()) const {
 		return refusedFiles > 0 && !tellsRefused && now >= mayNotify;
 	}
 	// It returns whether we hear when the user closes the message, as an answer to Ask::alert.
-	void tellRefused(std::function<bool(const std::string &name, int more)> show) {
+	void tellRefused(std::function<bool(const std::string &name, int more, bool cancelled)> show) {
 		tellsRefused = true;
 		tell([this, show] {
 			const int files = std::exchange(refusedFiles, 0);
@@ -266,7 +270,7 @@ public:
 			}
 			const std::weak_ptr<int> here = alive;
 			showsNotice = true;
-			if (show(std::exchange(refusedName, {}), files - 1) || here.expired()) return;
+			if (show(std::exchange(refusedName, {}), files - 1, refusedByCancel) || here.expired()) return;
 			// nobody tells us when it is closed, and they would pile up: no more until there is input
 			closedNotice();
 			mayNotify = Clock::time_point::max();
@@ -314,7 +318,8 @@ private:
 	struct Click {
 		int number, saves;
 		Clock::time_point until;
-		bool isCancelled;
+		bool isCancelled; // no more dialogs
+		bool isDone;      // cancelled, and surely this one: no more files are missed
 	};
 	std::map<int, std::function<void()>> open;
 	std::deque<Question> waiting;
@@ -323,29 +328,34 @@ private:
 	std::deque<Click> clicks; // the last ones
 	int lastClick = 0;
 	int asking = 0; // the click whose save dialog is open
+	bool askingIsSure = false;
 	int refusedFiles = 0, refusedClick = 0;
-	std::string refusedName; // the first one's
+	std::string refusedName;      // the first one's
+	bool refusedByCancel = false; // all of them
 	bool tellsRefused = false, showsNotice = false;
 	Clock::time_point mayNotify{}, noticeClosed{};
 	Clock::duration noticePause = betweenNotices;
 	std::optional<Clock::time_point> input, refused, savingRefused; // input: not used yet
 
 	void allowSaving(int saves, Clock::time_point now) {
-		clicks.push_back({++lastClick, saves, now + inputCountsForSaving, false});
+		clicks.push_back({++lastClick, saves, now + inputCountsForSaving, false, false});
 		if (clicks.size() <= size_t(clicksKept)) return;
-		const auto old = std::find_if(clicks.begin(), clicks.end(), [](const auto &c) { return c.isCancelled; });
+		const auto old = std::find_if(clicks.begin(), clicks.end(), [](const auto &c) { return c.isDone; });
 		clicks.erase(old == clicks.end() ? clicks.begin() : old);
 	}
 	// Whether no other click can still have files coming, however late
 	bool isOnly(int number) const {
-		return std::all_of(
-		    clicks.begin(), clicks.end(), [&](const auto &c) { return c.number == number || c.isCancelled; });
+		return std::all_of(clicks.begin(), clicks.end(), [&](const auto &c) { return c.number == number || c.isDone; });
 	}
-	void addRefused(const std::string &name, int click) {
+	void addRefused(const std::string &name, int click, bool cancelled) {
 		if (!refusedFiles++) {
 			refusedName = name;
 			refusedClick = click;
-		} else if (refusedClick != click) refusedClick = 0;
+			refusedByCancel = cancelled;
+			return;
+		}
+		if (refusedClick != click) refusedClick = 0;
+		refusedByCancel = refusedByCancel && cancelled;
 	}
 	bool allows(const Click &click, Clock::time_point now) const {
 		return click.saves > 0 && !click.isCancelled && (now <= click.until || click.number == asking);
@@ -364,6 +374,7 @@ private:
 			const auto question = std::move(waiting.front());
 			waiting.pop_front();
 			asking = question.file.click;
+			askingIsSure = question.file.isSure;
 			question.show();
 		}
 	}
@@ -390,11 +401,14 @@ private:
 		for (auto &click : clicks) {
 			if (click.number != number) continue;
 			if (agreed) click.until = now + inputCountsForSaving; // for its other files
-			else click.isCancelled = true;
+			else {
+				click.isCancelled = true;
+				click.isDone = click.isDone || askingIsSure;
+			}
 		}
 		if (agreed) return dropped;
 		savingRefused = now;
-		if (refusedClick == number) refusedFiles = 0;
+		if (askingIsSure && refusedClick == number) refusedFiles = 0;
 		std::deque<Question> others;
 		for (auto &question : std::exchange(waiting, {})) {
 			if (question.drop && question.file.click == number) dropped.push_back(std::move(question));
@@ -402,9 +416,9 @@ private:
 		}
 		waiting = std::move(others);
 		for (const auto &question : dropped)
-			if (!question.file.isSure) addRefused(question.file.name, 0);
+			if (!question.file.isSure) addRefused(question.file.name, 0, true);
 		if (savingCancelled)
-			for (const auto &name : savingCancelled(number)) addRefused(name, 0);
+			for (const auto &name : savingCancelled(number)) addRefused(name, 0, true);
 		return dropped;
 	}
 
