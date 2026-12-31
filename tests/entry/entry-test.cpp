@@ -8,8 +8,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
-#include <stdexcept>
+#include <new>
 #include <string>
+#include <utility>
 
 extern bool clap_init(const char *);
 extern void clap_deinit();
@@ -22,6 +23,17 @@ static void check(bool ok, const std::string &what) {
 }
 
 //---- the bridge ----
+
+// The next allocation fails, or all until the bridge is closed: an exception in the plugin's own code. The bridge's
+// functions never throw.
+static bool noMemory = false, noMemoryAtAll = false;
+void *operator new(std::size_t size) {
+	auto *made = std::exchange(noMemory, false) || noMemoryAtAll ? nullptr : std::malloc(size ? size : 1);
+	if (!made) throw std::bad_alloc();
+	return made;
+}
+void operator delete(void *made) noexcept { std::free(made); }
+void operator delete(void *made, std::size_t) noexcept { std::free(made); }
 
 enum class Start { works, fails, throws };
 static Start start = Start::works;
@@ -46,10 +58,13 @@ static clap_plugin_descriptor descriptorOf(const char *version) {
 extern "C" {
 bool wclap_global_init(unsigned int) {
 	++starts;
-	if (start == Start::throws) throw std::runtime_error("no engine");
-	return start == Start::works;
+	noMemoryAtAll = start == Start::throws; // the scan for WCLAPs gets over a single one
+	return start != Start::fails;
 }
-void wclap_global_deinit() { ++ends; }
+void wclap_global_deinit() {
+	noMemoryAtAll = false;
+	++ends;
+}
 void wclap_set_strings(const char *, const char *, const char *) {}
 void *wclap_open(const char *path) {
 	const std::string name = path;
@@ -71,7 +86,7 @@ bool wclap_close(void *wclap) {
 }
 const void *wclap_get_factory(void *wclap, const char *) {
 	auto *made = static_cast<Made *>(wclap);
-	if (made->isBroken) throw std::runtime_error("a broken bundle");
+	noMemory = made->isBroken;
 	return &made->factory;
 }
 }
@@ -99,7 +114,9 @@ int main() {
 	for (const auto how : {Start::fails, Start::throws}) {
 		start = how;
 		starts = ends = 0;
-		check(!clap_init(""), how == Start::fails ? "no engine: clap_init() says so" : "an exception: so, too");
+		const bool didStart = clap_init("");
+		noMemoryAtAll = false;
+		check(!didStart, how == Start::fails ? "no engine: clap_init() says so" : "an exception in it: so, too");
 		clap_deinit(); // as clap-wrapper does
 		clap_deinit();
 		check(ends == 1, "closed once");

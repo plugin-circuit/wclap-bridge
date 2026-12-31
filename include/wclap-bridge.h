@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 // Every path in this API is UTF-8, on Windows too (not the user's code page).
+// No function throws: what would be an exception is a failure, by the return value, with a line on stderr.
 
 // 0 means no limit
 bool wclap_global_init(unsigned int timeLimitMs);
