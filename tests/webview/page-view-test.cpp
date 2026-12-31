@@ -1395,6 +1395,30 @@ void testDialogs(bool canReplaceFileDialog) {
 		check(waitFor([&] { return !alone.notices->empty(); }, 5000), "a message without a window is not dropped");
 	}
 #endif
+#ifndef _WIN32                                 // where WebView2 fetches the file
+	for (const bool isThere : {true, false}) { // the plugin closes the view when it is asked for the file to save
+		Page closing;
+		const auto file = temporary / "folder" / "closing";
+		std::ofstream(file) << "old";
+		closing.options.dialogs.saveFile = [&](const std::string &, std::function<void(fs::path)> done) { done(file); };
+		closing.options.fetch = [&, isThere](const std::string &path) -> std::optional<PageResource> {
+			if (path == "/index.html") return PageResource{{kPage, kPage + std::strlen(kPage)}, ""};
+			closing.view.reset();
+			if (!isThere) return {};
+			return PageResource{{'n', 'e', 'w'}, ""};
+		};
+		closing.open();
+		closing.view->attach(parent);
+		closing.view->setVisible(true);
+		closing.clickOnly(downloads({{"closing", served}}));
+		waitFor([&] { return !closing.view; }, 5000);
+		harness::pump(200);
+		if (isThere) check(content(file) == "new", "a served file is saved although the view closes", content(file));
+		else
+			check(content(file) == "old" && closing.notices->size() == 1, "or the user hears that it isn't",
+			    std::to_string(closing.notices->size()));
+	}
+#endif
 	{ // half a character: some systems have no UTF-8 for it
 		Page half;
 		half.options.dialogs = dialogs;

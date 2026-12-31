@@ -192,10 +192,16 @@ struct Plugin {
 };
 static struct std::vector<Plugin> pluginList;
 
-CLAP_EXPORT bool clap_init(const char *modulePath) {
-	std::lock_guard<std::mutex> lock{initMutex};
-	if (initCounter++) return true;
-	
+// Versions are whatever a plugin says, and the parser throws if they aren't any
+static bool isNewer(const std::string &version, const std::string &than) {
+	try {
+		return semver::version::parse(version, false) > semver::version::parse(than, false);
+	} catch (const std::exception &) {
+		return false;
+	}
+}
+
+static bool loadWclaps() {
 	auto globalInit = wclap_global_init(250); // allow 250ms for any given function call
 	if (!globalInit) return false;
 	wclap_set_strings("wclap:", "[WCLAP] ", "");
@@ -221,9 +227,7 @@ CLAP_EXPORT bool clap_init(const char *modulePath) {
 					if (existingDesc.version.empty()) {
 						newer = true;
 					} else if (!desc.version.empty()) {
-						auto ver = semver::version::parse(desc.version);
-						auto existingVer = semver::version::parse(existingDesc.version);
-						newer = ver > existingVer;
+						newer = isNewer(desc.version, existingDesc.version);
 					}
 					if (newer) existing = {wclapIndex, pluginIndex};
 					break;
@@ -236,17 +240,39 @@ CLAP_EXPORT bool clap_init(const char *modulePath) {
 	
 	return true;
 }
-
-CLAP_EXPORT void clap_deinit() {
-	std::lock_guard<std::mutex> lock{initMutex};
-	if (--initCounter) return;
-
+static void unloadWclaps() {
 	wclapDirs.clear();
 	invalidations.clear();
 	wclapList.clear();
 	pluginList.clear();
 
 	wclap_global_deinit();
+}
+
+CLAP_EXPORT bool clap_init(const char *modulePath) {
+	std::lock_guard<std::mutex> lock{initMutex};
+	if (initCounter) {
+		++initCounter;
+		return true;
+	}
+	try { // nothing may be thrown into the host
+		if (loadWclaps()) {
+			initCounter = 1;
+			return true;
+		}
+	} catch (const std::exception &e) {
+		std::cerr << "WCLAP bridge plugin: " << e.what() << std::endl;
+	} catch (...) {
+		std::cerr << "WCLAP bridge plugin: failed to start" << std::endl;
+	}
+	unloadWclaps();
+	return false;
+}
+
+CLAP_EXPORT void clap_deinit() {
+	std::lock_guard<std::mutex> lock{initMutex};
+	if (--initCounter) return;
+	unloadWclaps();
 }
 
 static uint32_t pluginFactory_get_plugin_count(const struct clap_plugin_factory *factory) {

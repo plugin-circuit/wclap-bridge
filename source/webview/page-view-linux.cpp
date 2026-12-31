@@ -542,12 +542,16 @@ private:
 	void saveServed(const std::string &url, const PageFile &wanted) {
 		saveFile(wanted, [this, page = core, url](std::filesystem::path target) {
 			if (target.empty()) return;
+			// The plugin may close us in there: the user has chosen a place, and gets the file or a message even so
 			const auto response = page->respond(url, "");
-			if (page->closed) return;
-			if (response.status != 200) return notSaved(target, "");
+			const auto failed = [&](const std::string &why) {
+				if (page->closed) notice(*page, whyNotSaved(target, why));
+				else notSaved(target, why);
+			};
+			if (response.status != 200) return failed("");
 			std::string why;
 			const auto behind = pageSaveTarget(target, why);
-			if (!behind) return notSaved(target, why);
+			if (!behind) return failed(why);
 			const auto file = besides(*behind);
 			std::ofstream stream(file, std::ios::binary);
 			if (stream) keepPermissions(file, *behind); // `errno` stays otherwise
@@ -556,7 +560,7 @@ private:
 			std::error_code ignored;
 			auto error = stream ? putInPlace(file, *behind) : std::string{g_strerror(errno)};
 			if (!stream) std::filesystem::remove(file, ignored);
-			if (!error.empty()) notSaved(target, error);
+			if (!error.empty()) failed(error);
 		});
 	}
 

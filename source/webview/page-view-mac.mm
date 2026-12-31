@@ -244,8 +244,12 @@ private:
 	// the user was there, `requests` knows from the events our view got.
 	WKNavigationActionPolicy decide(WKNavigationAction *action) {
 		if (@available(macOS 11.3, *))
-			if (action.shouldPerformDownload)
-				return action.sourceFrame.mainFrame ? download(action.request.URL) : WKNavigationActionPolicyCancel;
+			if (action.shouldPerformDownload) {
+				if (action.sourceFrame.mainFrame) return download(action.request.URL);
+				// WebKit may not know the frame, whatever its header says: then the user hears of it
+				if (!action.sourceFrame) refuse(core->takeDownloadName(string(action.request.URL.absoluteString)));
+				return WKNavigationActionPolicyCancel;
+			}
 		if (!action.targetFrame) return WKNavigationActionPolicyAllow; // a new window: see newWindow()
 		if (!action.targetFrame.mainFrame) return WKNavigationActionPolicyAllow;
 		if (core->isOwnPage(string(action.request.URL.absoluteString))) return WKNavigationActionPolicyAllow;
@@ -276,16 +280,19 @@ private:
 		const auto page = core;
 		saveFile(wanted, ^(NSURL *target) {
 			if (!target) return;
+			// The plugin may close us in there: the user has chosen a place, and gets the file or a message even so
 			const auto response = page->respond(text, "");
-			if (page->closed) return;
-			if (response.status != 200) return notSaved(target, nil);
 			NSError *error = nil;
 			auto *asked = target;
+			const auto failed = [&] {
+				if (page->closed) notice(*page, whyNotSaved(asked, error));
+				else notSaved(asked, error);
+			};
+			if (response.status != 200) return failed();
 			target = behind(target, &error);
 			auto *file = target ? placeFor(target, &error) : nil;
 			auto *data = [NSData dataWithBytes:response.body.data() length:response.body.size()];
-			if (!file || ![data writeToURL:file options:0 error:&error] || !putInPlace(file, target, &error))
-				notSaved(asked, error);
+			if (!file || ![data writeToURL:file options:0 error:&error] || !putInPlace(file, target, &error)) failed();
 		});
 		return WKNavigationActionPolicyCancel;
 	}
@@ -316,8 +323,9 @@ private:
 			(__bridge NSString *)kLSQuarantineAgentNameKey : NSProcessInfo.processInfo.processName,
 		};
 		bool done = [file setResourceValue:origin forKey:NSURLQuarantinePropertiesKey error:error];
-		struct stat old;
-		if (done && !behind(target, error)) done = false; // something else came there in the meantime
+		struct stat made, old;
+		if (done && lstat(file.fileSystemRepresentation, &made) != 0) done = false;
+		else if (done && !behind(target, error)) done = false; // something else came there in the meantime
 		else if (done && lstat(target.fileSystemRepresentation, &old) != 0) {
 			done = [files moveItemAtURL:file toURL:target error:error];
 		} else if (done) {
@@ -330,7 +338,8 @@ private:
 			                         error:error];
 		}
 		[files removeItemAtURL:file.URLByDeletingLastPathComponent error:nil];
-		return done;
+		// a yes that left the old file would go unnoticed
+		return done && lstat(target.fileSystemRepresentation, &old) == 0 && old.st_size == made.st_size;
 	}
 	static NSString *whyNotSaved(NSURL *target, NSError *error) {
 		auto *text = [NSString stringWithFormat:@"“%@” couldn’t be saved.", target.lastPathComponent];
@@ -418,7 +427,9 @@ private:
 			objc_setAssociatedObject(
 			    download, &kNotice, ^(NSString *text) { notice(*page, text); }, OBJC_ASSOCIATION_COPY_NONATOMIC);
 			handler(file); // nil: cancelled
-			if (error && !page->closed) notSaved(asked, error);
+			if (!error) return;
+			if (page->closed) notice(*page, whyNotSaved(asked, error));
+			else notSaved(asked, error);
 		});
 	}
 	API_AVAILABLE(macos(11.3)) static void ended(WKDownload *download, MacPageView *owner, NSError *error) {

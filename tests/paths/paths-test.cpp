@@ -7,7 +7,9 @@
 #include <wasm.h>
 #include <wasmtime.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -74,6 +76,15 @@ static const char *const wat = R"((module
 	(func $factory (param i32) (result i32) (i32.const 0))
 ))";
 
+static void lock(const fs::path &folder, bool isLocked) {
+#ifdef _WIN32
+	const auto rule = isLocked ? L"\" /deny *S-1-1-0:(RD)" : L"\" /remove:d *S-1-1-0"; // everyone
+	_wsystem((L"icacls \"" + folder.wstring() + rule + L" > nul").c_str());
+#else
+	fs::permissions(folder, isLocked ? fs::perms::none : fs::perms::owner_all);
+#endif
+}
+
 static void run(const fs::path &home) {
 	const auto bundle = home / "WCLAP" / "test.wclap", data = home / "data", compiled = home / "compiled";
 	for (auto &folder : {bundle, data / "presets", data / "cache", data / "var", compiled}) fs::create_directories(folder);
@@ -94,9 +105,29 @@ static void run(const fs::path &home) {
 	write(home / "cache.toml", "[cache]\ndirectory = \"" + folder + "\"\n");
 	check(wclap_global_init_with_cache(0, utf8(home / "cache.toml").c_str()), "the bridge starts");
 
+	// what the scan can't read or name must not stop it
+	const std::vector<fs::path> locked{home / "WCLAP" / "0 locked", home / "WCLAP" / "zz locked"};
+	for (auto &one : locked) {
+		fs::create_directories(one / "hidden.wclap");
+		lock(one, true);
+	}
+	std::error_code error;
+	const bool isLocked = (fs::directory_iterator{locked[0], error}, bool(error));
+#ifdef _WIN32
+	fs::create_directory(home / "WCLAP" / L"half a character \xd800.wclap");
+#endif
 	const auto found = findWclaps(utf8(home / "WCLAP"));
-	check(found.size() == 1, "the plugin's scan finds the WCLAP (" + std::to_string(found.size()) + ")");
-	const auto path = found.empty() ? utf8(bundle) : found[0];
+	for (auto &one : locked) lock(one, false);
+	if (isLocked) {
+		check(found.size() == 1, "the plugin's scan finds the WCLAP beside unreadable folders (" + std::to_string(found.size()) + ")");
+	} else { // root may read everything
+		std::cout << "skip    unreadable folders: this user can read them" << std::endl;
+		check(found.size() == 3, "the plugin's scan finds the WCLAPs (" + std::to_string(found.size()) + ")");
+	}
+	check(findWclaps(utf8(bundle / "module.wasm")).empty(), "none in a file");
+	check(findWclaps(utf8(home / "nothing")).empty(), "none in a folder that isn't there");
+	check(findWclaps("\xff\xfe").empty(), "none in a path that isn't UTF-8");
+	const auto path = std::count(found.begin(), found.end(), utf8(bundle)) ? utf8(bundle) : "(not found)";
 	check(path == utf8(bundle), "with its path in UTF-8: " + path);
 
 	auto *wclap = wclap_open_with_dirs(path.c_str(), utf8(data / "presets").c_str(), utf8(data / "cache").c_str(), utf8(data / "var").c_str());
