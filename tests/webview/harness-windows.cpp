@@ -146,6 +146,7 @@ bool pressInPage(PageView &view, void *, char key) {
 // The host gets only keys that Windows says are down, in a window in front: so these are real ones, in a window that
 // can be seen. Not without being asked, the user may be typing.
 static std::string noKeys;
+std::string keyOrder() { return ""; }
 std::string whyNoKeys() { return noKeys; }
 static void press(int key, bool down) {
 	INPUT input{};

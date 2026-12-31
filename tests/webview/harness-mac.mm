@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <csignal>
+#include <cstdio>
 #include <set>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -15,13 +16,18 @@
 
 @interface HarnessHostView : NSView
 @property int keys;
+@property std::string order;
+@property NSTimeInterval pressed; // when
 @end
 @implementation HarnessHostView
 - (void)keyDown:(NSEvent *)event {
 	++self.keys;
+	self.order += "d";
+	self.pressed = NSProcessInfo.processInfo.systemUptime;
 }
 - (void)keyUp:(NSEvent *)event {
 	++self.keys;
+	self.order += "u";
 }
 - (BOOL)acceptsFirstResponder {
 	return YES;
@@ -119,9 +125,13 @@ bool isVisible(PageView &view) { return !web(view).hidden; }
 
 bool isolates() { return false; }
 
+static std::string lastKeys;
 int unusedKeys(PageView &view, void *parent, char key) {
 	auto *host = (__bridge HarnessHostView *)parent;
 	host.keys = 0;
+	host.order = "";
+	host.pressed = 0;
+	const auto start = NSProcessInfo.processInfo.systemUptime;
 	[host.window makeFirstResponder:web(view)];
 	NSString *text = [NSString stringWithFormat:@"%c", key];
 	for (const auto type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
@@ -139,8 +149,12 @@ int unusedKeys(PageView &view, void *parent, char key) {
 		pump(300);
 	}
 	for (int i = 0; i < 100 && host.keys < 2; ++i) pump(20); // WebKit gives them back when the page has seen them
+	lastKeys = host.order;
+	if (const auto took = host.pressed - start; took > 0.3)
+		std::printf("     '%c' came back after %.0f ms, the release was sent before\n", key, took * 1000);
 	return host.keys;
 }
+std::string keyOrder() { return lastKeys; }
 
 int transparent(PageView &view) {
 	__block int result = 0;

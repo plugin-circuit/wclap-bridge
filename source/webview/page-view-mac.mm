@@ -553,19 +553,14 @@ private:
 		              }];
 	}
 
-	// Keys the page doesn't use come back to us from WebKit as the same event, and go on to the host. Releases don't:
-	// they go to whoever got the press, so that no note hangs on a host's typing keyboard.
-	NSEvent *lastPress = nil;
-	NSMutableSet<NSNumber *> *hostKeys = [NSMutableSet set];
-	void keyDown(NSEvent *event) {
-		if (event == lastPress) [hostKeys addObject:@(event.keyCode)];
-		else if (!event.ARepeat) requests.userInput();
-		lastPress = event;
-	}
-	bool isHostKey(NSEvent *event) {
-		const bool pressed = [hostKeys containsObject:@(event.keyCode)];
-		[hostKeys removeObject:@(event.keyCode)];
-		return pressed;
+	// Keys the page doesn't use come back to us from WebKit as the same event, and go on to the host. Without their
+	// releases, notes would hang on a host's typing keyboard.
+	PageKeys<NSEvent *> keys;
+	NSEvent *keyDown(NSEvent *event) { // returns a release for the host
+		if (keys.isBack(event)) return keys.back(event).value_or(nil);
+		keys.press(event.keyCode, event);
+		if (!event.ARepeat) requests.userInput();
+		return nil;
 	}
 
 	// Cmd+C and the like. Hosts often have no Edit menu, which is where WebKit expects them to come from.
@@ -610,12 +605,15 @@ private:
 					callSuper<void>(self, mouse, event);
 				});
 			maker.override(@selector(keyDown:), ^(id self, NSEvent *event) {
-				if (auto *owner = ownerOf(self)) owner->keyDown(event);
+				auto *owner = ownerOf(self);
+				NSEvent *release = owner ? owner->keyDown(event) : nil;
+				auto *host = release ? ((NSView *)self).nextResponder : nil; // it may close us with the press
 				callSuper<void>(self, @selector(keyDown:), event);
+				[host keyUp:release];
 			});
 			maker.override(@selector(keyUp:), ^(id self, NSEvent *event) {
 				auto *owner = ownerOf(self);
-				auto *host = owner && owner->isHostKey(event) ? ((NSView *)self).nextResponder : nil;
+				auto *host = owner && owner->keys.release(event.keyCode, event) ? ((NSView *)self).nextResponder : nil;
 				callSuper<void>(self, @selector(keyUp:), event);
 				[host keyUp:event];
 			});

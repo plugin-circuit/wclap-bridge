@@ -7,6 +7,8 @@
 #include <chrono>
 #include <deque>
 #include <map>
+#include <optional>
+#include <set>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -233,6 +235,49 @@ public:
 private:
 	bool replaced = false;
 	static inline std::vector<PageSave *> underway; // in the order they were chosen
+};
+
+// Keys for the host, with web views that show the page each press first, and give it back (the same event) if the page
+// didn't use it. They don't do that with releases: a release goes to whoever got the press. A slow page may give the
+// press back only after the key was released, then the release waits for it. `Event` can be compared.
+template <class Event>
+class PageKeys {
+public:
+	// Whether the web view gives this one back
+	bool isBack(const Event &press) const {
+		return std::any_of(presses.begin(), presses.end(), [&](const auto &p) { return p.event == press; });
+	}
+	void press(int key, Event event) {
+		presses.push_back({key, std::move(event), {}});
+		if (presses.size() > kMost) presses.pop_front();
+	}
+	// The host gets this press. Returns the release it gets right after it, if there was one.
+	std::optional<Event> back(const Event &press) {
+		const auto found =
+		    std::find_if(presses.begin(), presses.end(), [&](const auto &p) { return p.event == press; });
+		if (found == presses.end()) return {};
+		const int key = found->key;
+		auto release = std::move(found->release);
+		presses.erase(presses.begin(), found + 1); // the page used those before it: they come back in order
+		if (!release) host.insert(key);
+		return release;
+	}
+	// Whether the host gets the release now
+	bool release(int key, Event event) {
+		const auto last = std::find_if(presses.rbegin(), presses.rend(), [&](const auto &p) { return p.key == key; });
+		if (last != presses.rend() && !last->release) last->release = std::move(event);
+		return host.erase(key) > 0;
+	}
+
+private:
+	struct Press {
+		int key;
+		Event event;
+		std::optional<Event> release;
+	};
+	static constexpr size_t kMost = 64; // the page may use them all
+	std::deque<Press> presses;          // the web view hasn't given back
+	std::set<int> host;                 // pressed ones the host got
 };
 
 // What a page asks of the user: when it may, and which questions are still open.

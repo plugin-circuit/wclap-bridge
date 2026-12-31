@@ -276,6 +276,29 @@ void testVisit() {
 	check(data.isOwnMessage(blank, visit), "opened again after a crash");
 }
 
+void testKeys() {
+	using Keys = PageKeys<std::string>;
+	const std::optional<std::string> none;
+	Keys keys;
+	keys.press(1, "press");
+	check(keys.isBack("press") && !keys.isBack("other"), "a press that comes back");
+	check(keys.back("press") == none && keys.release(1, "release") && !keys.release(1, "again"), "then its release");
+	keys.press(1, "used");
+	check(!keys.release(1, "release"), "no release of a press the page used");
+	keys.press(1, "late");
+	check(!keys.release(1, "waits") && keys.back("late") == "waits", "a release that waits for its press");
+	check(!keys.release(1, "again") && !keys.isBack("used"), "once");
+	keys.press(1, "a"), keys.press(2, "b");
+	check(!keys.release(1, "a up") && keys.back("a") == "a up" && keys.back("b") == none && keys.release(2, "b up"),
+	    "two keys at a time");
+	keys.press(1, "one"), keys.release(1, "one up"), keys.press(1, "two"), keys.release(1, "two up");
+	check(keys.back("one") == "one up" && keys.back("two") == "two up", "one key twice");
+	keys.press(1, "first"), keys.back("first"), keys.press(1, "repeat");
+	check(keys.release(1, "up") && keys.back("repeat") == "up", "a repeat that comes after the release");
+	for (int i = 0; i < 1000; ++i) keys.press(i, std::to_string(i));
+	check(!keys.isBack("0") && keys.isBack("999"), "not all are kept");
+}
+
 void testLimits() {
 	using Ask = PageRequests::Ask;
 	using Text = std::optional<std::string>;
@@ -1852,8 +1875,9 @@ void testLook() {
 	if (const int lock = harness::grantsPointerLock(*page.view); lock < 0) skip("pointer lock: needs a real click");
 	else check(lock == 1, "pointer lock is granted when the system asks");
 
-	page.run("(window.keys = [], window.use = false,"
-	         " addEventListener('keydown', (e) => { keys.push(e.key); if (use) e.preventDefault() }),"
+	page.run("(window.keys = [], window.use = false, window.takes = 0,"
+	         " addEventListener('keydown', (e) => { keys.push(e.key); if (use) e.preventDefault();"
+	         " for (const end = performance.now() + takes; performance.now() < end;); }),"
 	         " addEventListener('keyup', (e) => use && e.preventDefault()), 0)");
 	const int space = harness::unusedKeys(*page.view, parent, ' ');
 	if (space < 0) {
@@ -1877,8 +1901,20 @@ void testLook() {
 		page.run("(field.blur(), 0)");
 		const int after = harness::unusedKeys(*page.view, parent, ' ');
 		check(after == 2, "again after leaving the field",
-		    std::to_string(after) + ", the page saw " +
+		    std::to_string(after) + " (" + harness::keyOrder() + "), the page saw " +
 		        page.run("keys.join('|') + ' in ' + document.activeElement.tagName"));
+		if (harness::keyOrder().empty()) skip("keys for a slow page: the system has to say that they are still down");
+		else {
+			page.run("window.takes = 700"); // longer than the key is down
+			harness::unusedKeys(*page.view, parent, ' ');
+			same(harness::keyOrder(), "du", "the host gets both from a slow page, too");
+			page.run("window.use = true");
+			harness::unusedKeys(*page.view, parent, ' ');
+			same(harness::keyOrder(), "", "and none that it uses");
+			page.run("(window.use = false, window.takes = 0)");
+			harness::unusedKeys(*page.view, parent, ' ');
+			same(harness::keyOrder(), "du", "nor later");
+		}
 	}
 	page.view.reset();
 	harness::closeParent(parent);
@@ -1893,6 +1929,7 @@ int main(int argc, char **argv) {
 	fs::create_directories(temporary);
 	testCore();
 	testVisit();
+	testKeys();
 	testLimits();
 	if (!harness::start()) {
 		std::printf("FAIL no display\n");

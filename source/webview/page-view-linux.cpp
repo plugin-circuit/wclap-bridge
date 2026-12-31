@@ -122,19 +122,23 @@ public:
 				    self->tookInput(event);
 				    return FALSE;
 			    });
-		// WebKit holds a key back until the page has seen it, and lets it through if that didn't use it. It doesn't do
-		// so with releases: they go to whoever got the press.
+		// WebKit holds a key back until the page has seen it, and lets it through if that didn't use it: PageKeys
+		connect(
+		    view, "key-press-event", +[](GtkWidget *, GdkEventKey *event, LinuxPageView *self) -> gboolean {
+			    if (!self->keys.isBack(*event)) self->keys.press(event->hardware_keycode, *event);
+			    return FALSE;
+		    });
 		g_signal_connect_after(view, "key-press-event",
 		    G_CALLBACK(+[](GtkWidget *, GdkEventKey *event, LinuxPageView *self) -> gboolean {
-			    self->hostKeys.insert(event->hardware_keycode);
 			    self->toHost(event);
+			    if (const auto release = self->keys.back(*event)) self->toHost(*release);
 			    return TRUE;
 		    }),
 		    this);
 		connect(
 		    view, "key-release-event", +[](GtkWidget *, GdkEventKey *event, LinuxPageView *self) -> gboolean {
 			    self->heldKey = -1;
-			    if (self->hostKeys.erase(event->hardware_keycode)) self->toHost(event);
+			    if (self->keys.release(event->hardware_keycode, *event)) self->toHost(event);
 			    return FALSE;
 		    });
 		connect(
@@ -266,7 +270,16 @@ private:
 	::Window host = 0;
 	int width = 400, height = 300;
 	bool visible = true;
-	std::set<guint16> hostKeys; // pressed ones the host got
+	struct Key { // what the host gets of a key's event
+		GdkEventType type;
+		guint32 time;
+		guint state;
+		guint16 hardware_keycode;
+		Key(const GdkEventKey &event)
+		    : type(event.type), time(event.time), state(event.state), hardware_keycode(event.hardware_keycode) {}
+		bool operator==(const Key &) const = default;
+	};
+	PageKeys<Key> keys;
 	int heldKey = -1;
 	gint64 lastCrash = -G_MAXINT64 / 2;
 	WebKitScriptMessageReply *poll = nullptr; // the page waits for messages
@@ -729,17 +742,18 @@ private:
 		}
 	}
 
-	void toHost(const GdkEventKey *key) {
+	void toHost(const GdkEventKey *event) { toHost(Key{*event}); }
+	void toHost(const Key &key) {
 		if (!plug) return;
 		const IgnoreErrors ignore;
-		const bool down = key->type == GDK_KEY_PRESS;
+		const bool down = key.type == GDK_KEY_PRESS;
 		XEvent event{};
 		event.xkey.type = down ? KeyPress : KeyRelease;
 		event.xkey.window = host;
 		event.xkey.root = DefaultRootWindow(display());
-		event.xkey.time = key->time;
-		event.xkey.state = key->state & 0xffff;
-		event.xkey.keycode = key->hardware_keycode;
+		event.xkey.time = key.time;
+		event.xkey.state = key.state & 0xffff;
+		event.xkey.keycode = key.hardware_keycode;
 		event.xkey.same_screen = True;
 		XSendEvent(
 		    display(), host, True, down ? KeyPressMask : KeyReleaseMask, &event); // or the next around it that listens

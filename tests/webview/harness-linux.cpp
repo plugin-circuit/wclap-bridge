@@ -108,18 +108,26 @@ Size sizeOf(PageView &view) { return {attributes(view).width, attributes(view).h
 bool isVisible(PageView &view) { return attributes(view).map_state == IsViewable; }
 bool isolates() { return false; }
 
+static std::string lastKeys;
+std::string keyOrder() { return lastKeys; }
 int unusedKeys(PageView &view, void *, char key) {
 	auto *gdk = gdk_display_get_default();
 	auto *plug = gtk_widget_get_parent(GTK_WIDGET(web(view)));
 	gtk_widget_grab_focus(GTK_WIDGET(web(view)));
 	XEvent received;
 	while (XCheckMaskEvent(host, KeyPressMask | KeyReleaseMask, &received)) {}
-	int count = 0;
+	lastKeys.clear();
+	const auto receive = [&](int milliseconds) {
+		pump(milliseconds);
+		XSync(host, False);
+		while (XCheckMaskEvent(host, KeyPressMask | KeyReleaseMask, &received))
+			lastKeys += received.type == KeyPress ? 'd' : 'u';
+	};
 	for (const auto type : {GDK_KEY_PRESS, GDK_KEY_RELEASE}) {
 		auto *event = gdk_event_new(type);
 		event->key.window = GDK_WINDOW(g_object_ref(gtk_widget_get_window(plug)));
 		event->key.send_event = FALSE;
-		event->key.time = GDK_CURRENT_TIME;
+		event->key.time = guint32(g_get_monotonic_time() / 1000); // each its own, as from the X server
 		event->key.keyval = guint(key);
 		event->key.string = g_strdup_printf("%c", key);
 		event->key.length = 1;
@@ -131,11 +139,10 @@ int unusedKeys(PageView &view, void *, char key) {
 		gdk_event_set_device(event, gdk_seat_get_keyboard(gdk_display_get_default_seat(gdk)));
 		gtk_main_do_event(event);
 		gdk_event_free(event);
-		pump(300);
-		XSync(host, False);
-		while (XCheckMaskEvent(host, KeyPressMask | KeyReleaseMask, &received)) ++count;
+		receive(300);
 	}
-	return count;
+	for (int i = 0; i < 100 && lastKeys.size() < 2; ++i) receive(20); // as on macOS
+	return int(lastKeys.size());
 }
 
 int transparent(PageView &view) {
