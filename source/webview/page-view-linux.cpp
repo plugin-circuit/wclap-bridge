@@ -157,9 +157,11 @@ public:
 		};
 		gtk_widget_show(GTK_WIDGET(view));
 		load();
+		all.insert(this);
 	}
 
 	~LinuxPageView() override {
+		all.erase(this);
 		core->closed = true;
 		const IgnoreErrors ignore;
 		answerPoll({});
@@ -192,6 +194,10 @@ public:
 			    self->detach(); // the host destroyed the window; the page stays
 			    return TRUE;
 		    });
+		connect(
+		    plug, "destroy", +[](GtkWidget *, LinuxPageView *self) { // by GTK, which would end the page, too
+			    self->leave();
+		    });
 		gtk_window_set_default_size(GTK_WINDOW(plug), width, height);
 		gtk_container_add(GTK_CONTAINER(plug), GTK_WIDGET(view));
 		gtk_widget_realize(plug);
@@ -202,10 +208,20 @@ public:
 	void detach() override {
 		if (!plug) return;
 		const IgnoreErrors ignore;
-		auto *old = std::exchange(plug, nullptr);
-		g_signal_handlers_disconnect_by_data(old, this);
-		gtk_container_remove(GTK_CONTAINER(old), GTK_WIDGET(view));
-		gtk_widget_destroy(old);
+		gtk_widget_destroy(leave());
+	}
+	// If a host destroys its window before it tells us, GTK would write to ours, and an X error ends the process
+	static void detachDestroyed() {
+		for (auto *one : std::set<LinuxPageView *>{all}) {
+			if (!all.count(one) || !one->plug) continue;
+			bool isThere = false;
+			{
+				const IgnoreErrors ignore;
+				XWindowAttributes attributes;
+				isThere = XGetWindowAttributes(display(), one->window(), &attributes);
+			}
+			if (!isThere) one->detach();
+		}
 	}
 	void setSize(uint32_t w, uint32_t h) override {
 		width = int(std::clamp(w, 1u, 32767u)); // X11's limits
@@ -228,6 +244,15 @@ public:
 	}
 
 private:
+	static inline std::set<LinuxPageView *> all;
+
+	GtkWidget *leave() { // the plug
+		auto *old = std::exchange(plug, nullptr);
+		g_signal_handlers_disconnect_by_data(old, this);
+		gtk_container_remove(GTK_CONTAINER(old), GTK_WIDGET(view));
+		return old;
+	}
+
 	const std::shared_ptr<PageCore> core;
 	const PageDialogs &dialogs;
 	PageRequests requests;
@@ -728,7 +753,12 @@ std::unique_ptr<PageView> PageView::create(PageOptions options) {
 const char *PageView::windowApi() { return "x11"; }
 void PageView::pump() {
 	if (g_main_depth() > 0) return; // the host runs GTK's loop
-	for (int i = 0; i < 200 && g_main_context_iteration(nullptr, FALSE); ++i) {}
+	if (!gdk_display_get_default()) return;
+	const IgnoreErrors ignore; // it may also go right after we looked
+	for (int i = 0; i < 200; ++i) {
+		LinuxPageView::detachDestroyed();
+		if (!g_main_context_iteration(nullptr, FALSE)) return;
+	}
 }
 
 } // namespace wclap_bridge

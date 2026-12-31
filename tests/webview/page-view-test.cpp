@@ -1058,7 +1058,30 @@ void testWindows() {
 	fetching.view = PageView::create(fetching.options);
 	check(waitFor([&] { return !fetching.view; }), "closed from inside a request");
 	harness::pump(200);
+
+#if !defined(_WIN32) && !defined(__APPLE__) // a host that destroys its window before it closes the GUI
+	Page left("com.example.left"), beside("com.example.beside");
+	left.open(), beside.open();
+	beside.view->attach(one);
+	for (int i = 0; i < 3; ++i) {
+		void *gone = harness::openParent(300, 200);
+		left.view->attach(gone);
+		left.view->setVisible(true);
+		if (i) left.run("window.kept = 43"); // else while it is being shown
+		harness::closeParent(gone);
+		if (i == 2) left.view->setSize(200, 100);
+		harness::pump(500);
+		check(harness::hasParent(*left.view, nullptr), "the host's window is gone, and we are out of it");
+	}
+	same(left.run("window.kept"), "43", "the page lives on");
+	same(beside.run("7"), "7", "as do those in other windows");
+	check(left.view->attach(two) && harness::hasParent(*left.view, two), "and can go to another one");
 	harness::closeParent(two);
+	left.view.reset(); // at once
+	harness::pump(200);
+	two = nullptr;
+#endif
+	if (two) harness::closeParent(two);
 	harness::closeParent(one);
 }
 
