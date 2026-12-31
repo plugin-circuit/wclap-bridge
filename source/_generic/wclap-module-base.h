@@ -87,6 +87,14 @@ struct WclapModuleBase {
 	}
 	WclapModuleBase(const WclapModuleBase &other) = delete;
 	~WclapModuleBase() {
+		stopThreads(); // if the module's constructor failed
+	}
+	// No new ones from now on, and waits for those there are
+	void stopThreads() {
+		{
+			auto lock = threadLock();
+			isClosing = true;
+		}
 		auto checkThreadsStopped = [&]() -> bool {
 			bool allStopped = true;
 			
@@ -104,29 +112,30 @@ struct WclapModuleBase {
 	}
 
 	wclap_bridge::PluginLookup<Plugin> pluginList; // wait-free get(): host callbacks run on the audio thread
+	using PluginRef = wclap_bridge::PluginLookup<Plugin>::Ref; // the plugin stays as long as it is held
 	
 	// Use the `void *` context pointer of a struct to find the `Plugin`.
-	static Plugin * getPlugin(void *context, Pointer<const wclap_host> host) {
+	static PluginRef getPlugin(void *context, Pointer<const wclap_host> host) {
 		auto &self = *(WclapModuleBase *)context;
 		auto dataPtr = self.mainThread->get(host[&wclap_host::host_data]);
 		return self.pluginList.get(dataPtr.wasmPointer);
 	}
-	static Plugin * getPlugin(void *context, Pointer<const wclap_input_events> events) {
+	static PluginRef getPlugin(void *context, Pointer<const wclap_input_events> events) {
 		auto &self = *(WclapModuleBase *)context;
 		auto ctxPtr = self.mainThread->get(events[&wclap_input_events::ctx]);
 		return self.pluginList.get(ctxPtr.wasmPointer);
 	}
-	static Plugin * getPlugin(void *context, Pointer<const wclap_output_events> events) {
+	static PluginRef getPlugin(void *context, Pointer<const wclap_output_events> events) {
 		auto &self = *(WclapModuleBase *)context;
 		auto ctxPtr = self.mainThread->get(events[&wclap_output_events::ctx]);
 		return self.pluginList.get(ctxPtr.wasmPointer);
 	}
-	static Plugin * getPlugin(void *context, Pointer<const wclap_istream> stream) {
+	static PluginRef getPlugin(void *context, Pointer<const wclap_istream> stream) {
 		auto &self = *(WclapModuleBase *)context;
 		auto ctxPtr = self.mainThread->get(stream[&wclap_istream::ctx]);
 		return self.pluginList.get(ctxPtr.wasmPointer);
 	}
-	static Plugin * getPlugin(void *context, Pointer<const wclap_ostream> stream) {
+	static PluginRef getPlugin(void *context, Pointer<const wclap_ostream> stream) {
 		auto &self = *(WclapModuleBase *)context;
 		auto ctxPtr = self.mainThread->get(stream[&wclap_ostream::ctx]);
 		return self.pluginList.get(ctxPtr.wasmPointer);
@@ -186,6 +195,7 @@ struct WclapModuleBase {
 		}
 	};
 	std::mutex threadMutex;
+	bool isClosing = false; // with `threadMutex`
 	std::lock_guard<std::mutex> threadLock() {
 		return std::lock_guard<std::mutex>{threadMutex};
 	}

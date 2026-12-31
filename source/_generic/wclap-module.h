@@ -63,10 +63,7 @@ struct WclapModule : public WclapModuleBase {
 		hasError = false;
 	}
 	~WclapModule() {
-		// Prevent any new threads from spawning after this point
-		auto lock = this->threadLock();
-		instanceGroup->wasiThreadSpawn = nullptr;
-		instanceGroup->wasiThreadSpawnContext = nullptr;
+		stopThreads(); // while everything their host functions use is there
 	}
 
 	std::optional<PluginFactory> pluginFactory;
@@ -290,6 +287,7 @@ struct WclapModule : public WclapModuleBase {
 		}
 
 		auto locked = threadLock();
+		if (isClosing) return -1;
 
 		auto instance = instanceGroup->startInstance();
 		if (!instance) {
@@ -332,7 +330,7 @@ struct WclapModule : public WclapModuleBase {
 			return self.hostWebviewPtr.cast<const void>();
 		}
 
-		auto *plugin = getPlugin(context, wHost);
+		const auto plugin = getPlugin(context, wHost);
 		if (!plugin) return {0};
 		
 		const void *nativeHostExt = plugin->host->get_extension(plugin->host, hostExtStr.c_str());
@@ -384,40 +382,40 @@ LOG_EXPR(hostExtStr);
 		return {0};
 	}
 	static void hostTemplate_request_restart(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
+		const auto plugin = getPlugin(context, wHost);
 		if (plugin) return plugin->host->request_restart(plugin->host);
 	}
 	static void hostTemplate_request_process(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
+		const auto plugin = getPlugin(context, wHost);
 		if (plugin) return plugin->host->request_process(plugin->host);
 	}
 	static void hostTemplate_request_callback(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
+		const auto plugin = getPlugin(context, wHost);
 		if (plugin) return plugin->host->request_callback(plugin->host);
 	}
 
 	static uint32_t inputEventsTemplate_size(void *context, Pointer<const wclap_input_events> obj) {
-		auto *plugin = getPlugin(context, obj);
+		const auto plugin = getPlugin(context, obj);
 		if (plugin) return plugin->inputEventsSize();
 		return 0;
 	}
 	static Pointer<const wclap_event_header> inputEventsTemplate_get(void *context, Pointer<const wclap_input_events> obj, uint32_t index) {
-		auto *plugin = getPlugin(context, obj);
+		const auto plugin = getPlugin(context, obj);
 		if (plugin) return plugin->inputEventsGet(index);
 		return {0};
 	}
 	static bool outputEventsTemplate_try_push(void *context, Pointer<const wclap_output_events> obj, Pointer<const wclap_event_header> event) {
-		auto *plugin = getPlugin(context, obj);
+		const auto plugin = getPlugin(context, obj);
 		if (plugin) return plugin->outputEventsTryPush(event);
 		return false;
 	}
 	static int64_t istreamTemplate_read(void *context, Pointer<const wclap_istream> obj, Pointer<void> buffer, uint64_t size) {
-		auto *plugin = getPlugin(context, obj);
+		const auto plugin = getPlugin(context, obj);
 		if (plugin) return plugin->istreamRead(buffer, size);
 		return -1;
 	}
 	static int64_t ostreamTemplate_write(void *context, Pointer<const wclap_ostream> obj, Pointer<const void> buffer, uint64_t size) {
-		auto *plugin = getPlugin(context, obj);
+		const auto plugin = getPlugin(context, obj);
 		if (plugin) return plugin->ostreamWrite(buffer, size);
 		return -1;
 	}
@@ -425,67 +423,67 @@ LOG_EXPR(hostExtStr);
 	wclap_host_ambisonic hostAmbisonic;
 	Pointer<wclap_host_ambisonic> hostAmbisonicPtr;
 	static void hostAmbisonic_changed(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostAmbisonic->changed(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostAmbisonic) return plugin->hostAmbisonic->changed(plugin->host);
 	}
 
 	wclap_host_audio_ports_config hostAudioPortsConfig;
 	Pointer<wclap_host_audio_ports_config> hostAudioPortsConfigPtr;
 	static void hostAudioPortsConfig_rescan(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostAudioPortsConfig->rescan(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostAudioPortsConfig) return plugin->hostAudioPortsConfig->rescan(plugin->host);
 	}
 
 	wclap_host_audio_ports hostAudioPorts;
 	Pointer<wclap_host_audio_ports> hostAudioPortsPtr;
 	static bool hostAudioPorts_is_rescan_flag_supported(void *context, Pointer<const wclap_host> wHost, uint32_t flag) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostAudioPorts->is_rescan_flag_supported(plugin->host, flag);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostAudioPorts) return plugin->hostAudioPorts->is_rescan_flag_supported(plugin->host, flag);
 		return false;
 	}
 	static void hostAudioPorts_rescan(void *context, Pointer<const wclap_host> wHost, uint32_t flags) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostAudioPorts->rescan(plugin->host, flags);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostAudioPorts) return plugin->hostAudioPorts->rescan(plugin->host, flags);
 	}
 
 	wclap_host_gui hostGui;
 	Pointer<wclap_host_gui> hostGuiPtr;
 	static void hostGui_resize_hints_changed(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostGui->resize_hints_changed(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostGui) return plugin->hostGui->resize_hints_changed(plugin->host);
 	}
 	static bool hostGui_request_resize(void *context, Pointer<const wclap_host> wHost, uint32_t width, uint32_t height) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostGui->request_resize(plugin->host, width, height);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostGui) return plugin->hostGui->request_resize(plugin->host, width, height);
 		return false;
 	}
 	static bool hostGui_request_show(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostGui->request_show(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostGui) return plugin->hostGui->request_show(plugin->host);
 		return false;
 	}
 	static bool hostGui_request_hide(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostGui->request_hide(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostGui) return plugin->hostGui->request_hide(plugin->host);
 		return false;
 	}
 	static void hostGui_closed(void *context, Pointer<const wclap_host> wHost, bool was_destroyed) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostGui->closed(plugin->host, was_destroyed);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostGui) return plugin->hostGui->closed(plugin->host, was_destroyed);
 	}
 
 	wclap_host_latency hostLatency;
 	Pointer<wclap_host_latency> hostLatencyPtr;
 	static void hostLatency_changed(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostLatency->changed(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostLatency) return plugin->hostLatency->changed(plugin->host);
 	}
 
 	wclap_host_log hostLog;
 	Pointer<wclap_host_log> hostLogPtr;
 	static void hostLog_log(void *context, Pointer<const wclap_host> wHost, int32_t severity, Pointer<const char> msg) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) {
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostLog) {
 			auto msgString = plugin->mainThread->getString(msg, wclap_bridge::maxLogStringLength);
 			return plugin->hostLog->log(plugin->host, severity, msgString.c_str());
 		}
@@ -494,42 +492,42 @@ LOG_EXPR(hostExtStr);
 	wclap_host_note_name hostNoteName;
 	Pointer<wclap_host_note_name> hostNoteNamePtr;
 	static void hostNoteName_changed(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostNoteName->changed(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostNoteName) return plugin->hostNoteName->changed(plugin->host);
 	}
 
 	wclap_host_note_ports hostNotePorts;
 	Pointer<wclap_host_note_ports> hostNotePortsPtr;
 	static uint32_t hostNotePorts_supported_dialects(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostNotePorts->supported_dialects(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostNotePorts) return plugin->hostNotePorts->supported_dialects(plugin->host);
 		return false;
 	}
 	static void hostNotePorts_rescan(void *context, Pointer<const wclap_host> wHost, uint32_t flags) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostNotePorts->rescan(plugin->host, flags);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostNotePorts) return plugin->hostNotePorts->rescan(plugin->host, flags);
 	}
 
 	wclap_host_params hostParams;
 	Pointer<wclap_host_params> hostParamsPtr;
 	static void hostParams_rescan(void *context, Pointer<const wclap_host> wHost, uint32_t flags) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostParams->rescan(plugin->host, flags);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostParams) return plugin->hostParams->rescan(plugin->host, flags);
 	}
 	static void hostParams_clear(void *context, Pointer<const wclap_host> wHost, uint32_t paramId, uint32_t flags) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostParams->clear(plugin->host, paramId, flags);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostParams) return plugin->hostParams->clear(plugin->host, paramId, flags);
 	}
 	static void hostParams_request_flush(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostParams->request_flush(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostParams) return plugin->hostParams->request_flush(plugin->host);
 	}
 
 	wclap_host_preset_load hostPresetLoad;
 	Pointer<wclap_host_preset_load> hostPresetLoadPtr;
 	static void hostPresetLoad_on_error(void *context, Pointer<const wclap_host> wHost, uint32_t location_kind, Pointer<const char> location, Pointer<const char> load_key, int32_t os_error, Pointer<const char> msg) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) {
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostPresetLoad) {
 			auto locationString = plugin->mainThread->getString(location, wclap_bridge::maxLogStringLength);
 			auto loadKeyString = plugin->mainThread->getString(load_key, wclap_bridge::maxLogStringLength);
 			auto msgString = plugin->mainThread->getString(msg, wclap_bridge::maxLogStringLength);
@@ -537,8 +535,8 @@ LOG_EXPR(hostExtStr);
 		}
 	}
 	static void hostPresetLoad_loaded(void *context, Pointer<const wclap_host> wHost, uint32_t location_kind, Pointer<const char> location, Pointer<const char> load_key) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) {
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostPresetLoad) {
 			auto locationString = plugin->mainThread->getString(location, wclap_bridge::maxLogStringLength);
 			auto loadKeyString = plugin->mainThread->getString(load_key, wclap_bridge::maxLogStringLength);
 			return plugin->hostPresetLoad->loaded(plugin->host, location_kind, locationString.c_str(), loadKeyString.c_str());
@@ -548,61 +546,61 @@ LOG_EXPR(hostExtStr);
 	wclap_host_remote_controls hostRemoteControls;
 	Pointer<wclap_host_remote_controls> hostRemoteControlsPtr;
 	static void hostRemoteControls_changed(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostRemoteControls->changed(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostRemoteControls) return plugin->hostRemoteControls->changed(plugin->host);
 	}
 	static void hostRemoteControls_suggest_page(void *context, Pointer<const wclap_host> wHost, uint32_t page_id) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostRemoteControls->suggest_page(plugin->host, page_id);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostRemoteControls) return plugin->hostRemoteControls->suggest_page(plugin->host, page_id);
 	}
 
 	wclap_host_state hostState;
 	Pointer<wclap_host_state> hostStatePtr;
 	static void hostState_mark_dirty(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostState->mark_dirty(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostState) return plugin->hostState->mark_dirty(plugin->host);
 	}
 
 	wclap_host_surround hostSurround;
 	Pointer<wclap_host_surround> hostSurroundPtr;
 	static void hostSurround_changed(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostSurround->changed(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostSurround) return plugin->hostSurround->changed(plugin->host);
 	}
 
 	wclap_host_tail hostTail;
 	Pointer<wclap_host_tail> hostTailPtr;
 	static void hostTail_changed(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostTail->changed(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostTail) return plugin->hostTail->changed(plugin->host);
 	}
 
 	wclap_host_thread_check hostThreadCheck;
 	Pointer<wclap_host_thread_check> hostThreadCheckPtr;
 	static bool hostThreadCheck_is_main_thread(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostThreadCheck->is_main_thread(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostThreadCheck) return plugin->hostThreadCheck->is_main_thread(plugin->host);
 		return true;
 	}
 	static bool hostThreadCheck_is_audio_thread(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostThreadCheck->is_audio_thread(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostThreadCheck) return plugin->hostThreadCheck->is_audio_thread(plugin->host);
 		return true;
 	}
 
 	wclap_host_thread_pool hostThreadPool;
 	Pointer<wclap_host_thread_pool> hostThreadPoolPtr;
 	static bool hostThreadPool_request_exec(void *context, Pointer<const wclap_host> wHost, uint32_t num_tasks) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostThreadPool->request_exec(plugin->host, num_tasks);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostThreadPool) return plugin->hostThreadPool->request_exec(plugin->host, num_tasks);
 		return false;
 	}
 
 	wclap_host_timer_support hostTimerSupport;
 	Pointer<wclap_host_timer_support> hostTimerSupportPtr;
 	static bool hostTimerSupport_register_timer(void *context, Pointer<const wclap_host> wHost, uint32_t period_ms, Pointer<uint32_t> timer_id) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) {
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostTimerSupport) {
 			uint32_t nativeTimerId = 0;
 			if (plugin->hostTimerSupport->register_timer(plugin->host, period_ms, &nativeTimerId)) {
 				plugin->mainThread->set(timer_id, nativeTimerId);
@@ -613,16 +611,16 @@ LOG_EXPR(hostExtStr);
 		return false;
 	}
 	static bool hostTimerSupport_unregister_timer(void *context, Pointer<const wclap_host> wHost, uint32_t timer_id) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostTimerSupport->unregister_timer(plugin->host, timer_id);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostTimerSupport) return plugin->hostTimerSupport->unregister_timer(plugin->host, timer_id);
 		return false;
 	}
 
 	wclap_host_track_info hostTrackInfo;
 	Pointer<wclap_host_track_info> hostTrackInfoPtr;
 	static bool hostTrackInfo_get(void *context, Pointer<const wclap_host> wHost, Pointer<wclap_track_info> infoPtr) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) {
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostTrackInfo) {
 			clap_track_info info{.flags=0, .name={}, .color={0, 0, 0, 0}, .audio_channel_count=0, .audio_port_type=nullptr};
 			if (plugin->hostTrackInfo->get(plugin->host, &info)) {
 				wclap_track_info wclapInfo;
@@ -646,14 +644,14 @@ LOG_EXPR(hostExtStr);
 	wclap_host_voice_info hostVoiceInfo;
 	Pointer<wclap_host_voice_info> hostVoiceInfoPtr;
 	static void hostVoiceInfo_changed(void *context, Pointer<const wclap_host> wHost) {
-		auto *plugin = getPlugin(context, wHost);
-		if (plugin) return plugin->hostVoiceInfo->changed(plugin->host);
+		const auto plugin = getPlugin(context, wHost);
+		if (plugin && plugin->hostVoiceInfo) return plugin->hostVoiceInfo->changed(plugin->host);
 	}
 
 	wclap_host_webview hostWebview;
 	Pointer<wclap_host_webview> hostWebviewPtr;
 	static bool hostWebview_send(void *context, Pointer<const wclap_host> wHost, Pointer<const void> buffer, uint32_t size) {
-		auto *plugin = getPlugin(context, wHost);
+		const auto plugin = getPlugin(context, wHost);
 		if (plugin) return plugin->webviewSend(buffer, size);
 		return false;
 	}

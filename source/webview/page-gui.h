@@ -1,5 +1,6 @@
 // clap.gui on top of PageView, for the bridge: the window a host gets for a plugin that only has a page.
-// Main thread only, like the extension itself.
+// Main thread only, like the extension itself. Only send() may be called on others: the view isn't theirs, and gets
+// nothing from them.
 #pragma once
 
 #include "page-view.h"
@@ -7,9 +8,11 @@
 #include <clap/clap.h>
 #include <clap/ext/draft/webview.h>
 
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace wclap_bridge {
@@ -37,11 +40,15 @@ public:
 		if (is(api, CLAP_WINDOW_API_WEBVIEW)) return true;
 		view = PageView::create(std::move(options));
 		if (!view) return false;
+		viewThread = std::this_thread::get_id();
 		view->setSize(width, height);
 		return true;
 	}
 	// The view goes last: its end can call back
-	void destroy() { auto closing = std::exchange(view, nullptr); }
+	void destroy() {
+		viewThread = std::thread::id{};
+		auto closing = std::exchange(view, nullptr);
+	}
 	bool isOpen() const { return view != nullptr; }
 
 	bool getSize(uint32_t *w, uint32_t *h) const {
@@ -70,7 +77,9 @@ public:
 
 	// To the page, wherever it is shown. False if it is nowhere.
 	bool send(const void *data, uint32_t size) {
-		if (view) return view->send(data, size);
+		const auto owner = viewThread.load();
+		if (owner == std::this_thread::get_id()) return view->send(data, size);
+		if (owner != std::thread::id{}) return false;
 		return hostWebview && hostWebview->send(host, data, size);
 	}
 
@@ -78,7 +87,8 @@ private:
 	const clap_host *host = nullptr;
 	const clap_host_webview *hostWebview = nullptr;
 	std::unique_ptr<PageView> view;
-	uint32_t width = 400, height = 250; // for plugins that don't say
+	std::atomic<std::thread::id> viewThread{}; // while there is a view
+	uint32_t width = 400, height = 250;        // for plugins that don't say
 
 	static bool is(const char *a, const char *b) { return !std::strcmp(a, b); }
 };
