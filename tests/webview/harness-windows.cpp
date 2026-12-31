@@ -5,6 +5,7 @@
 #include <WebView2.h>
 
 #include <chrono>
+#include <functional>
 
 namespace harness {
 
@@ -165,38 +166,71 @@ int unusedKeys(PageView &view, void *parent, char key) {
 	return hostKeys;
 }
 
-// Loads the page again and notes what WebView2 says of its messages
+// Notes what WebView2 says of an event. Lives on the stack, as long as the function that needs it.
+template <class Interface, class Event>
+struct Listener final : Interface {
+	std::string &seen;
+	const std::function<std::string(Event *)> tell;
+	Listener(std::string &all, std::function<std::string(Event *)> f) : seen(all), tell(std::move(f)) {}
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override {
+		*object = this;
+		return S_OK;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+	ULONG STDMETHODCALLTYPE Release() override { return 1; }
+	HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *, Event *event) override {
+		seen += tell(event) + "; ";
+		return S_OK;
+	}
+};
+static std::string taken(LPWSTR text) {
+	const auto copy = "[" + narrow(text) + "]";
+	CoTaskMemFree(text);
+	return copy;
+}
+// Loads the page again meanwhile
 std::string whyNoMessage(PageView &view) {
-	struct Listener final : ICoreWebView2WebMessageReceivedEventHandler {
-		std::string seen;
-		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override {
-			*object = this;
-			return S_OK;
-		}
-		ULONG STDMETHODCALLTYPE AddRef() override { return 2; } // lives as long as this function needs it
-		ULONG STDMETHODCALLTYPE Release() override { return 1; }
-		HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *event) override {
-			LPWSTR source = nullptr, text = nullptr;
-			event->get_Source(&source);
-			event->TryGetWebMessageAsString(&text);
-			seen += " message from [" + narrow(source) + "]: [" + narrow(text) + "]";
-			CoTaskMemFree(source);
-			CoTaskMemFree(text);
-			return S_OK;
-		}
-	} listener;
 	auto *engine = web(view);
 	if (!engine) return "WebView2 hasn't started";
-	EventRegistrationToken token{};
-	const auto added = engine->add_WebMessageReceived(&listener, &token);
+	std::string seen;
+	Listener<ICoreWebView2NavigationStartingEventHandler, ICoreWebView2NavigationStartingEventArgs> starting(
+	    seen, [](auto *event) {
+		    LPWSTR uri = nullptr;
+		    UINT64 number = 0;
+		    BOOL cancelled = FALSE;
+		    event->get_Uri(&uri);
+		    event->get_NavigationId(&number);
+		    event->get_Cancel(&cancelled);
+		    return "starting " + std::to_string(number) + " " + taken(uri) + (cancelled ? " cancelled" : "");
+	    });
+	Listener<ICoreWebView2ContentLoadingEventHandler, ICoreWebView2ContentLoadingEventArgs> loading(
+	    seen, [](auto *event) {
+		    UINT64 number = 0;
+		    BOOL isError = FALSE;
+		    event->get_NavigationId(&number);
+		    event->get_IsErrorPage(&isError);
+		    return "loading " + std::to_string(number) + (isError ? " error page" : "");
+	    });
+	Listener<ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2WebMessageReceivedEventArgs> message(
+	    seen, [](auto *event) {
+		    LPWSTR source = nullptr, text = nullptr;
+		    event->get_Source(&source);
+		    event->TryGetWebMessageAsString(&text);
+		    const auto from = taken(source);
+		    return "message from " + from + " " + taken(text);
+	    });
+	EventRegistrationToken tokens[3]{};
+	engine->add_NavigationStarting(&starting, &tokens[0]);
+	engine->add_ContentLoading(&loading, &tokens[1]);
+	engine->add_WebMessageReceived(&message, &tokens[2]);
 	engine->Reload();
 	pump(3000);
+	engine->remove_NavigationStarting(tokens[0]);
+	engine->remove_ContentLoading(tokens[1]);
+	engine->remove_WebMessageReceived(tokens[2]);
 	LPWSTR source = nullptr;
 	engine->get_Source(&source);
-	const auto all = "at [" + narrow(source) + "]" + (listener.seen.empty() ? " no message" : listener.seen);
-	CoTaskMemFree(source);
-	if (SUCCEEDED(added)) engine->remove_WebMessageReceived(token);
-	return all;
+	return "at " + taken(source) + ": " + seen;
 }
 int transparent(PageView &) { return -1; }
 int grantsPointerLock(PageView &) { return -1; }

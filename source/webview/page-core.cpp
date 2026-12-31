@@ -307,6 +307,10 @@ bool PageCore::isOwnPage(std::string_view url) const {
 	return isServed(url) || isOrigin(url, startOrigin);
 }
 
+bool PageCore::isOwnMessage(std::string_view source, const PageVisit &visit) const {
+	return isOwnPage(source) || (startsWith(startUrl, "data:") && source == "about:blank" && visit.isStartPage());
+}
+
 bool PageCore::isExternal(std::string_view url) {
 	return startsWith(url, "https://") || startsWith(url, "http://") || startsWith(url, "mailto:");
 }

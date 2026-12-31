@@ -46,6 +46,25 @@ struct PageResponse {
 	std::vector<unsigned char> body;
 };
 
+// Whether the page in the view is still the start page, for WebView2, which calls each data: page about:blank. It gives
+// every navigation a number, and tells when one starts and when its document comes.
+class PageVisit {
+public:
+	void open() { isOurs = true; } // the view goes to the start page
+	void starts(uint64_t number, std::string_view url) {
+		const PageAddress address{url};
+		if (std::exchange(isOurs, false)) start = address;
+		if (start && *start == address) startNumber = number; // also when the page loads itself again
+	}
+	void loads(uint64_t number) { isStart = startNumber == number; }
+	bool isStartPage() const { return isStart; }
+
+private:
+	bool isOurs = false, isStart = false;
+	std::optional<PageAddress> start;
+	std::optional<uint64_t> startNumber;
+};
+
 // Shared, so that a callback into the plugin can close the view it came from.
 class PageCore : public std::enable_shared_from_this<PageCore> {
 public:
@@ -56,8 +75,10 @@ public:
 	const std::string origin; // of served files
 	std::string startUrl;
 
-	bool isServed(std::string_view url) const;    // one of our files
-	bool isOwnPage(std::string_view url) const;   // the main frame may show it
+	bool isServed(std::string_view url) const;  // one of our files
+	bool isOwnPage(std::string_view url) const; // the main frame may show it
+	// Whether a message is from our page, by the address WebView2 gives for the main frame
+	bool isOwnMessage(std::string_view source, const PageVisit &visit) const;
 	static bool isExternal(std::string_view url); // the default browser may open it
 
 	PageResponse respond(const std::string &url, const std::string &rangeHeader) const;

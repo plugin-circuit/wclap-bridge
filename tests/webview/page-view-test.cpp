@@ -204,6 +204,41 @@ void testCore() {
 	    "links for the browser");
 }
 
+// WebView2 calls data: pages about:blank
+void testVisit() {
+	PageOptions options;
+	options.pluginId = "id.a";
+	options.start = "data:text/html,x";
+	const PageCore data(options, "https", ".localhost");
+	options.start = "/index.html";
+	const PageCore served(options, "https", ".localhost");
+	const std::string blank = "about:blank";
+	PageVisit visit;
+	check(!data.isOwnMessage(blank, visit), "about:blank before our page is there");
+	visit.open();
+	visit.starts(1, "data:text/html,x");
+	check(!data.isOwnMessage(blank, visit), "nor while it is on its way");
+	visit.loads(1);
+	check(data.isOwnMessage(blank, visit), "our data: page may talk");
+	check(!data.isOwnMessage("", visit) && !data.isOwnMessage("about:blank#x", visit) &&
+	          !data.isOwnMessage("https://example.com/", visit),
+	    "only as about:blank");
+	check(!served.isOwnMessage(blank, visit), "about:blank never talks if the plugin's page is served");
+	visit.starts(2, "data:text/html,x");
+	visit.loads(2);
+	check(data.isOwnMessage(blank, visit), "loaded again");
+	visit.starts(3, "data:text/html,y");
+	check(data.isOwnMessage(blank, visit), "still there while another one is on its way");
+	visit.loads(3);
+	check(!data.isOwnMessage(blank, visit), "another data: page");
+	visit.loads(4);
+	check(!data.isOwnMessage(blank, visit), "a page nobody told us of");
+	visit.open();
+	visit.starts(5, "data:text/html,x");
+	visit.loads(5);
+	check(data.isOwnMessage(blank, visit), "opened again after a crash");
+}
+
 void testLimits() {
 	using Ask = PageRequests::Ask;
 	using Text = std::optional<std::string>;
@@ -715,6 +750,29 @@ void testFiles() {
 	    "com.example.data", "data:text/html,<script>window.parent.postMessage(new Uint8Array([104,105]),'*')</script>");
 	const bool opened = data.open("hi");
 	check(opened, "data: page", opened ? "" : harness::whyNoMessage(*data.view));
+
+	// both ways, and what isn't this page
+	Page talking("com.example.data",
+	    "data:text/html,<body><script>const say = (t) => parent.postMessage(new TextEncoder().encode(t), '*');"
+	    "addEventListener('message', async (e) => { if (!(e.data instanceof ArrayBuffer)) return;"
+	    " const t = new TextDecoder().decode(e.data); if (t.startsWith('run:'))"
+	    " try { say('=' + await eval(t.slice(4))) } catch (x) { say('=error ' + x) } }); say('hello')</script>");
+	const bool talks = talking.open();
+	check(talks, "data: page that listens", talks ? "" : harness::whyNoMessage(*talking.view));
+	if (!talks) return;
+	same(talking.run("location.protocol"), "data:", "messages to it");
+	same(talking.run(
+	         "new Promise((done) => { const f = document.createElement('iframe'); f.src = 'about:blank';"
+	         " f.onload = () => { const w = f.contentWindow; let sent = 0; for (const text of ['n', 'mZXZpbA==']) try {"
+	         " w.chrome.webview.postMessage(text); ++sent } catch (e) {} done('tried') };"
+	         " document.body.append(f) })"),
+	    "tried", "a frame in it");
+	harness::pump(500);
+	check(!talking.has("evil"), "an about:blank frame can't talk to the plugin");
+	if (!harness::tellsFrames()) return skip("leaving a data: page: the web view doesn't tell it from a frame");
+	talking.run("(location.href = 'about:blank', 0)");
+	harness::pump(500);
+	same(talking.run("location.protocol"), "data:", "it can't go to about:blank");
 }
 
 void testMessages() {
@@ -824,13 +882,17 @@ void testSharedWorld() {
 	void *parent = harness::openParent(300, 200);
 	Page page;
 	const std::string transport = "{post: (text) => { log[log.length] = text }, listen: () => {}, events: true}";
-	page.files["/index.html"] = "<!doctype html><script>window.log = []</script><script>" +
-	                            PageCore::script(transport) +
-	                            "</script><script>"
-	                            "Object.defineProperty(KeyboardEvent.prototype, 'keyCode', {get: () => 13});"
-	                            "Array.prototype.toString = () => 'd,13,0';"
-	                            "window.setTimeout = (f) => { f(); f(); f() }</script>" +
-	                            kPage;
+	page.files["/index.html"] =
+	    "<!doctype html><script>window.log = []; window.seen = []; window.errors = [];"
+	    "for (const type of ['keydown', 'keyup']) addEventListener(type, (e) =>"
+	    " e.isTrusted && seen.push(type === 'keydown' ? 'kd,32,0' : 'ku,32,0'), true);"
+	    "addEventListener('error', (e) => errors.push(e.message + ' ' + e.lineno))</script><script>" +
+	    PageCore::script(transport) +
+	    "</script><script>"
+	    "Object.defineProperty(KeyboardEvent.prototype, 'keyCode', {get: () => 13});"
+	    "Array.prototype.toString = () => 'd,13,0';"
+	    "window.setTimeout = (f) => { f(); f(); f() }</script>" +
+	    kPage;
 	page.open();
 	page.view->attach(parent);
 	page.view->setVisible(true);
@@ -838,15 +900,27 @@ void testSharedWorld() {
 	    "(() => { let all = ''; for (const t of log) if (t[0] === 'k') all += t + ' '; return all })()";
 	page.run("(document.dispatchEvent(new KeyboardEvent('keydown', {key: 'x', keyCode: 88})), 0)");
 	same(page.run(keys), "", "made-up keys aren't reported");
-	if (!harness::pressInPage(*page.view, parent, ' ')) skip("keys");
+	// Chromium drops keys as long as it holds back a page's first picture, so press until the page itself has seen one.
+	// What it has seen, the script must report.
+	const std::string whole = "(/kd,32,0.*ku,32,0/.test(seen.join()) + '')";
+	bool canPress = true;
+	int presses = 0;
+	do {
+		canPress = harness::pressInPage(*page.view, parent, ' ');
+		++presses;
+	} while (canPress && page.run(whole) != "true" && presses < 15);
+	if (!canPress) skip("keys");
 	else {
-		// the script reports after a timer, for which a page that isn't seen may have to wait a second
-		const auto reported = [&] { return page.run(keys) == "kd,32,0 ku,32,0 "; };
-		const bool inTime = waitFor(reported, 5000);
-		check(inTime, "the key that was pressed is reported, once, whatever the page replaced",
-		    page.run("document.visibilityState + ': ' + log.join('|')"));
 		harness::pump(1500);
-		check(reported(), "and not again");
+		const auto reported = page.run(keys);
+		const auto why =
+		    page.run("'the page saw [' + seen.join(' ') + '], the script said [' + log.join('|') + '], errors ['"
+		             " + errors.join('|') + '], ' + document.visibilityState + ', focus ' + document.hasFocus()") +
+		    ", presses " + std::to_string(presses);
+		if (presses > 1) std::printf("     keys came late: %s\n", why.c_str());
+		same(page.run(whole), "true", "the page sees a key: " + why);
+		same(reported, page.run("seen.join(' ') + ' '"),
+		    "the keys that were pressed are reported, each once, whatever the page replaced: " + why);
 	}
 
 	// a browser that doesn't let go of its object
@@ -1624,6 +1698,7 @@ int main(int argc, char **argv) {
 	temporary = fs::temp_directory_path() / ("wclap-webview-test-" + std::to_string(now));
 	fs::create_directories(temporary);
 	testCore();
+	testVisit();
 	testLimits();
 	if (!harness::start()) {
 		std::printf("FAIL no display\n");

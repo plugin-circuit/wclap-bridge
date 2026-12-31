@@ -225,6 +225,7 @@ private:
 	const PageDialogs &dialogs;
 	const bool comReady;
 	PageRequests requests;
+	PageVisit visit;
 	using Ask = PageRequests::Ask;
 	using Answer = std::optional<std::string>;
 	std::deque<std::function<void()>> questions; // for the user, each asked from a message of its own
@@ -380,7 +381,10 @@ private:
 		fit();
 	}
 
-	void load() { web->Navigate(wide(core->startUrl).c_str()); }
+	void load() {
+		visit.open();
+		web->Navigate(wide(core->startUrl).c_str());
+	}
 
 	// What is sent while the page's process ends, before ProcessFailed says so, is lost: WebView2 doesn't tell what
 	// arrived
@@ -396,7 +400,8 @@ private:
 		        [this](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *event) {
 			        LPWSTR source = nullptr, message = nullptr;
 			        event->get_Source(&source);
-			        if (!core->isOwnPage(take(source)) || FAILED(event->TryGetWebMessageAsString(&message))) return;
+			        if (!core->isOwnMessage(take(source), visit) || FAILED(event->TryGetWebMessageAsString(&message)))
+				        return;
 			        const auto text = take(message);
 			        if (text == "n") {
 				        listening = true;
@@ -421,7 +426,11 @@ private:
 			        LPWSTR uri = nullptr;
 			        event->get_Uri(&uri);
 			        const auto url = take(uri);
-			        if (core->isOwnPage(url)) return;
+			        if (core->isOwnPage(url)) {
+				        UINT64 number = 0;
+				        event->get_NavigationId(&number);
+				        return visit.starts(number, url);
+			        }
 			        event->put_Cancel(TRUE);
 			        BOOL clicked = FALSE;
 			        event->get_IsUserInitiated(&clicked);
@@ -432,7 +441,10 @@ private:
 		// A new document, before any script in it, and nothing else: not a download, not a jump inside the page
 		web->add_ContentLoading(
 		    handler<ICoreWebView2ContentLoadingEventHandler>(IID_ICoreWebView2ContentLoadingEventHandler,
-		        [this](ICoreWebView2 *, ICoreWebView2ContentLoadingEventArgs *) {
+		        [this](ICoreWebView2 *, ICoreWebView2ContentLoadingEventArgs *event) {
+			        UINT64 number = 0;
+			        event->get_NavigationId(&number);
+			        visit.loads(number);
 			        listening = false; // until it says so
 		        })
 		        .get(),
