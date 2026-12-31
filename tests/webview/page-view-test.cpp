@@ -658,9 +658,23 @@ void testLimits() {
 		check(d.take("blob:a", true, {""})->name == "A" && !d.count(), "and comes");
 		check(!d.take("blob:a", true, {}) && d.take("blob:c", false, {"C"})->name == "C",
 		    "not twice, but nothing else is refused");
+		check(!d.take("blob:a", false, {"A"}), "nor if the first one was only slow");
+		d.clicked("blob:a", {"A2"});
+		check(d.take("blob:a", false, {})->name == "A2", "clicked again, it comes again");
+		d.clicked("blob:no", {"N", 7});
+		d.drop(7);
+		check(!d.take("blob:no", false, {"N"}), "one that was cancelled doesn't come late");
 		d.clicked("blob:gone", {"G"});
 		for (int i = 0; i < 100 && lost.empty(); ++i) d.check(missing, lost);
 		check(lost == std::vector<std::string>{"G"} && !d.count(), "in the end it is given up, and said");
+		check(!d.take("blob:gone", false, {"G"}), "and doesn't come after that");
+		{
+			PageSave first{"/a/x"}, elsewhere{"/a/y"}, second{"/a/x"}, third{"/a/x"};
+			second.isThere();
+			check(
+			    first.isReplaced() && !second.isReplaced(), "the file chosen last stays, not the one that is slowest");
+			check(!elsewhere.isReplaced() && !third.isReplaced(), "and only that one");
+		}
 		missing.clear();
 		const std::string large = "data:," + std::string(PageDownloads::longest, 'x');
 		d.clicked(large, {"L"});
@@ -1253,7 +1267,20 @@ void testDialogs(bool canReplaceFileDialog) {
 		    what + " goes where a link leads",
 		    "holds \"" + content(real) + "\", last served " + page.requests.back() + ", asked " +
 		        std::to_string(asked.size()) + ": " + (asked.empty() ? "" : asked.back()));
+		harness::pump(1500); // time for a second one, see PageDownloads
+		check(asked.size() == 1, "and is asked for once", std::to_string(asked.size()));
 		check(mode(real) == 0600, "to be read by the same people", std::to_string(mode(real)));
+	}
+	{ // a large one, and before it is complete a small one to the same place
+		target = way;
+		asked.clear();
+		page.clickOnly(downloads({{"large", "URL.createObjectURL(new Blob([new Uint8Array(200 << 20)]))"}}));
+		check(waitFor([&] { return !asked.empty(); }), "a large file is on its way");
+		page.clickOnly(downloads({{"small", served}}));
+		check(waitFor([&] { return content(real) == "x"; }), "a small one to the same place is there");
+		harness::pump(4000);
+		check(fs::file_size(real) == 1, "and stays, as the user chose it last", std::to_string(fs::file_size(real)));
+		check(asked == std::vector<std::string>{"save large", "save small"}, "without a message");
 	}
 	target = temporary / "folder" / "nowhere.txt";
 	fs::create_symlink("gone/nowhere", target);

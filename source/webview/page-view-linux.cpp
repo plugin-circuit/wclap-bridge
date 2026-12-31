@@ -425,7 +425,8 @@ private:
 
 	// Files are written beside the old one and take its place in one step when they are complete.
 	struct Download {
-		std::filesystem::path target, file;
+		PageSave save; // the place
+		std::filesystem::path file;
 		std::string error;
 		std::shared_ptr<const PageCore> page;
 	};
@@ -543,7 +544,7 @@ private:
 				if (!behind && view) view->notSaved(target, why);
 				webkit_download_cancel(download);
 			} else {
-				auto *saving = new Download{*behind, besides(*behind), "", page};
+				auto *saving = new Download{PageSave{*behind}, besides(*behind), "", page};
 				g_signal_connect(download, "failed", G_CALLBACK(+[](WebKitDownload *, GError *error, Download *d) {
 					d->error = string(error->message);
 				}),
@@ -552,12 +553,13 @@ private:
 				g_signal_connect_data(
 				    download, "finished", G_CALLBACK(+[](WebKitDownload *self, Download *d) {
 					    std::error_code ignored;
-					    if (d->error.empty()) d->error = putInPlace(d->file, d->target);
+					    const auto &target = d->save.target;
+					    if (d->error.empty() && !d->save.isReplaced()) d->error = putInPlace(d->file, target);
 					    else std::filesystem::remove(d->file, ignored);
-					    if (d->error.empty()) return;
-					    if (auto *view = ownerOf(webkit_download_get_web_view(self)))
-						    view->notSaved(d->target, d->error);
-					    else notice(*d->page, whyNotSaved(d->target, d->error));
+					    if (d->save.isReplaced()) return;
+					    if (d->error.empty()) return d->save.isThere();
+					    if (auto *view = ownerOf(webkit_download_get_web_view(self))) view->notSaved(target, d->error);
+					    else notice(*d->page, whyNotSaved(target, d->error));
 				    }),
 				    saving, +[](gpointer d, GClosure *) { delete static_cast<Download *>(d); }, GConnectFlags(0));
 				webkit_download_set_destination(download, saving->file.c_str());
@@ -589,6 +591,7 @@ private:
 			auto error = stream ? putInPlace(file, *behind) : std::string{g_strerror(errno)};
 			if (!stream) std::filesystem::remove(file, ignored);
 			if (!error.empty()) failed(error);
+			else PageSave{*behind}.isThere();
 		});
 	}
 

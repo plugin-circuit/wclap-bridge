@@ -142,13 +142,20 @@ public:
 		wanted.push_back({PageAddress{url}, url.size() <= longest ? url : "", file, 0});
 	}
 	// WebKit has it and wants to know where to put it: which it is, or `other` for one that isn't noted here. Nothing
-	// if we asked for it again and it had come after all.
+	// if it has come already, by itself or because we asked for it again, or isn't wanted any more.
 	std::optional<PageFile> take(std::string_view url, bool askedAgain, const PageFile &other) {
 		const PageAddress address{url};
 		const auto one =
 		    std::find_if(wanted.begin(), wanted.end(), [&](const auto &w) { return w.address == address; });
-		if (one == wanted.end()) return askedAgain ? std::optional<PageFile>{} : other;
+		if (one == wanted.end()) {
+			if (askedAgain) return {};
+			const auto late = std::find(done.begin(), done.end(), address);
+			if (late == done.end()) return other;
+			done.erase(late);
+			return {};
+		}
 		const auto file = one->file;
+		if (askedAgain) isDone(address);
 		wanted.erase(one);
 		return file;
 	}
@@ -166,6 +173,7 @@ public:
 				continue;
 			}
 			if (!w->file.isSure) unsure.push_back(w->file.name);
+			isDone(w->address);
 			w = wanted.erase(w);
 		}
 		return unsure;
@@ -178,6 +186,7 @@ public:
 				++w;
 			} else {
 				lost.push_back(w->file.name);
+				isDone(w->address);
 				w = wanted.erase(w);
 			}
 		}
@@ -191,6 +200,37 @@ private:
 		int tried;
 	};
 	std::vector<Wanted> wanted;
+	// Settled before the click's own download came, which may be slow rather than lost
+	std::deque<PageAddress> done;
+	void isDone(const PageAddress &address) {
+		done.push_back(address);
+		if (done.size() > 64) done.pop_front();
+	}
+};
+
+// A file on its way to where the user wants it, from the answer to the dialog until it is there. Of two for one place
+// the one chosen last stays, whichever is complete first. Main thread.
+class PageSave {
+public:
+	explicit PageSave(std::filesystem::path place) : target(std::move(place)) { underway.push_back(this); }
+	~PageSave() { underway.erase(std::find(underway.begin(), underway.end(), this)); }
+	PageSave(const PageSave &) = delete;
+	PageSave &operator=(const PageSave &) = delete;
+
+	const std::filesystem::path target;
+	bool isReplaced() const { return replaced; } // one chosen later is there already: this one isn't wanted any more
+	void isThere() {
+		for (auto *other : underway) {
+			if (other == this) return;
+			std::error_code ignored; // equivalent: names may differ in case
+			if (other->target == target || std::filesystem::equivalent(other->target, target, ignored))
+				other->replaced = true;
+		}
+	}
+
+private:
+	bool replaced = false;
+	static inline std::vector<PageSave *> underway; // in the order they were chosen
 };
 
 // What a page asks of the user: when it may, and which questions are still open.

@@ -295,6 +295,7 @@ private:
 			auto *file = target ? placeFor(target, &error) : nil;
 			auto *data = [NSData dataWithBytes:response.body.data() length:response.body.size()];
 			if (!file || ![data writeToURL:file options:0 error:&error] || !putInPlace(file, target, &error)) failed();
+			else PageSave{target.fileSystemRepresentation}.isThere();
 		});
 		return WKNavigationActionPolicyCancel;
 	}
@@ -374,7 +375,7 @@ private:
 	}
 
 	// WebKit's own downloads (of blobs, say). They go on if our view is closed: the download keeps its delegate.
-	static constexpr char kDelegate = 0, kTarget = 0, kFile = 0, kAgain = 0, kNotice = 0;
+	static constexpr char kDelegate = 0, kSave = 0, kTarget = 0, kFile = 0, kAgain = 0, kNotice = 0;
 	API_AVAILABLE(macos(11.3)) static void follow(WKDownload *download, id delegate) {
 		objc_setAssociatedObject(download, &kDelegate, delegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 		download.delegate = delegate;
@@ -426,6 +427,11 @@ private:
 			auto *file = target ? placeFor(target, &error) : nil;
 			objc_setAssociatedObject(download, &kTarget, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 			objc_setAssociatedObject(download, &kFile, file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			if (file) {
+				const auto underway = std::make_shared<PageSave>(target.fileSystemRepresentation);
+				objc_setAssociatedObject(
+				    download, &kSave, ^PageSave *() { return underway.get(); }, OBJC_ASSOCIATION_COPY_NONATOMIC);
+			}
 			objc_setAssociatedObject(
 			    download, &kNotice, ^(NSString *text) { notice(*page, text); }, OBJC_ASSOCIATION_COPY_NONATOMIC);
 			handler(file); // nil: cancelled
@@ -438,8 +444,12 @@ private:
 		NSURL *target = objc_getAssociatedObject(download, &kTarget),
 		      *file = objc_getAssociatedObject(download, &kFile);
 		if (!file) return; // refused before
-		if (error) [[NSFileManager defaultManager] removeItemAtURL:file.URLByDeletingLastPathComponent error:nil];
-		else if (putInPlace(file, target, &error)) return;
+		PageSave * (^underway)() = objc_getAssociatedObject(download, &kSave);
+		objc_setAssociatedObject(download, &kSave, nil, OBJC_ASSOCIATION_COPY_NONATOMIC); // gone when we return
+		if (error || underway()->isReplaced()) {
+			[[NSFileManager defaultManager] removeItemAtURL:file.URLByDeletingLastPathComponent error:nil];
+			if (underway()->isReplaced()) return;
+		} else if (putInPlace(file, target, &error)) return underway()->isThere();
 		if (owner) return owner->notSaved(target, error);
 		void (^tell)(NSString *) = objc_getAssociatedObject(download, &kNotice);
 		tell(whyNotSaved(target, error));
