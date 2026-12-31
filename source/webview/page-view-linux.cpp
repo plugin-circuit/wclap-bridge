@@ -757,11 +757,9 @@ const char *PageView::windowApi() { return "x11"; }
 void PageView::pump() {
 	if (g_main_depth() > 0) return; // the host runs GTK's loop
 	if (!gdk_display_get_default()) return;
-	const IgnoreErrors ignore; // it may also go right after we looked
-	for (int i = 0; i < 200; ++i) {
-		LinuxPageView::detachDestroyed();
-		if (!g_main_context_iteration(nullptr, FALSE)) return;
-	}
+	LinuxPageView::detachDestroyed(); // once: it asks the server for each page
+	const IgnoreErrors ignore;        // one may also go right after that
+	for (int i = 0; i < 200 && g_main_context_iteration(nullptr, FALSE); ++i) {}
 }
 
 } // namespace wclap_bridge
