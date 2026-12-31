@@ -434,6 +434,7 @@ private:
 
 		// The WCLAP must be initialised before anything queries its extensions (clap-helpers aborts otherwise)
 		if (!mainThread->call(ptr[&wclap_plugin::init], ptr)) return false;
+		findAudioExtensions();
 
 		pageGui.init(host);
 		return true;
@@ -482,7 +483,66 @@ private:
 	AUDIO_FUNCTION(audioFlush, wclap_plugin_params, flush); // attached and active
 	AUDIO_FUNCTION(tailGet, wclap_plugin_tail, get);
 	AUDIO_FUNCTION(poolExec, wclap_plugin_thread_pool, exec);
+	AUDIO_FUNCTION(portSetActive, wclap_plugin_audio_ports_activation, set_active);
 #undef AUDIO_FUNCTION
+
+	// A pointer the host's threads may read while another one stores it: get_extension() is thread-safe
+	template<class E>
+	class Extension {
+	public:
+		Extension &operator=(Pointer<const E> pointer) {
+			at.store(pointer.wasmPointer, std::memory_order_relaxed);
+			return *this;
+		}
+		explicit operator bool() const {
+			return at.load(std::memory_order_relaxed) != 0;
+		}
+		template<class Member>
+		auto operator[](Member member) const {
+			return Pointer<const E>{at.load(std::memory_order_relaxed)}[member];
+		}
+
+	private:
+		std::atomic<Size> at{0};
+	};
+
+	// The extensions with functions for the audio thread. We ask for them ourselves on the main thread while nothing
+	// processes: when the plugin has started, and before each activation. get_extension(), which any thread may call at
+	// any time, only hands out what was found. What was there stays, should the plugin not say so later.
+	const std::thread::id createThread = std::this_thread::get_id();
+	std::atomic<bool> didFind{false};
+	template<class E>
+	bool find(Extension<E> &extension, const char *id) {
+		auto scoped = module.arenaPool.scoped();
+		auto found = mainThread->call(ptr[&wclap_plugin::get_extension], ptr, scoped.writeString(id));
+		if (!found) return false;
+		extension = found.template cast<const E>();
+		return true;
+	}
+	void findAudioExtensions() {
+		didFind = true;
+		if (find(paramsExt, CLAP_EXT_PARAMS)) {
+			const auto flush = paramsExt[&wclap_plugin_params::flush];
+			mainFlush.take(*this, mainThread, flush, "params.flush");
+			if (audioAttached) audioFlush.take(*this, audioThread, flush, "params.flush");
+		}
+		if (find(tailExt, CLAP_EXT_TAIL)) {
+			tailGet.take(*this, mainThread, tailExt[&wclap_plugin_tail::get], "tail.get");
+		}
+		if (find(threadPoolExt, CLAP_EXT_THREAD_POOL)) {
+			poolExec.take(*this, mainThread, threadPoolExt[&wclap_plugin_thread_pool::exec], "thread_pool.exec");
+		}
+		if (find(audioPortsActivationExt, CLAP_EXT_AUDIO_PORTS_ACTIVATION)) {
+			portSetActive.take(*this, mainThread, audioPortsActivationExt[&wclap_plugin_audio_ports_activation::set_active], "audio_ports_activation.set_active");
+		}
+	}
+	bool isFound(const char *id) {
+		if (!didFind && std::this_thread::get_id() == createThread) findAudioExtensions(); // the host asks during init()
+		if (!std::strcmp(id, CLAP_EXT_PARAMS)) return bool(paramsExt);
+		if (!std::strcmp(id, CLAP_EXT_TAIL)) return bool(tailExt);
+		if (!std::strcmp(id, CLAP_EXT_THREAD_POOL)) return bool(threadPoolExt);
+		return bool(audioPortsActivationExt);
+	}
 
 	std::atomic<bool> active{false}; // set by activate/deactivate (main thread)
 	bool pluginActivate(double sRate, uint32_t minFrames, uint32_t maxFrames) {
@@ -496,6 +556,7 @@ private:
 			audioProcess.take(*this, audioAttached ? audioThread : mainThread, ptr[&wclap_plugin::process], "process");
 			if (!audioProcess) return false;
 		}
+		findAudioExtensions();
 		const bool ok = audioThread->call(ptr[&wclap_plugin::activate], ptr, sRate, minFrames, maxFrames);
 		active.store(ok, std::memory_order_relaxed);
 		return ok;
@@ -829,16 +890,22 @@ private:
 	}
 
 	const void * pluginGetExtension(const char *pluginExtId) {
+		bool didAsk = false; // see findAudioExtensions()
+		for (const auto *id : {CLAP_EXT_PARAMS, CLAP_EXT_TAIL, CLAP_EXT_THREAD_POOL, CLAP_EXT_AUDIO_PORTS_ACTIVATION}) {
+			if (std::strcmp(pluginExtId, id)) continue;
+			if (!isFound(id)) return nullptr;
+			didAsk = true;
+		}
 		auto scoped = module.arenaPool.scoped();
-		auto extIdPtr = scoped.writeString(pluginExtId);
-		auto wclapExt = mainThread->call(ptr[&wclap_plugin::get_extension], ptr, extIdPtr);
+		Pointer<const void> wclapExt{0};
+		if (!didAsk) wclapExt = mainThread->call(ptr[&wclap_plugin::get_extension], ptr, scoped.writeString(pluginExtId));
 		// clap.gui is ours to provide (PageGui hosts the WCLAP's page): a WCLAP may offer only the webview extension
 #ifdef __linux__
 		const bool ours = !std::strcmp(pluginExtId, CLAP_EXT_GUI) || !std::strcmp(pluginExtId, CLAP_EXT_TIMER_SUPPORT);
 #else
 		const bool ours = !std::strcmp(pluginExtId, CLAP_EXT_GUI);
 #endif
-		if (!wclapExt && !ours) return nullptr;
+		if (!wclapExt && !ours && !didAsk) return nullptr;
 		
 		if (!std::strcmp(pluginExtId, CLAP_EXT_AMBISONIC)) {
 			ambisonicExt = wclapExt.cast<const wclap_plugin_ambisonic>();
@@ -848,7 +915,6 @@ private:
 			};
 			return &ext;
 		} else if (!std::strcmp(pluginExtId, CLAP_EXT_AUDIO_PORTS_ACTIVATION)) {
-			audioPortsActivationExt = wclapExt.cast<const wclap_plugin_audio_ports_activation>();
 			static const clap_plugin_audio_ports_activation ext{
 				.can_activate_while_processing=clapPluginMethod<&Plugin::audioPortsActivation_can_activate_while_processing>(),
 				.set_active=clapPluginMethod<&Plugin::audioPortsActivation_set_active>(),
@@ -936,12 +1002,6 @@ private:
 			};
 			return &ext;
 		} else if (!std::strcmp(pluginExtId, CLAP_EXT_PARAMS)) {
-			if (!paramsExt) { // the first time: later, the audio thread may be using them
-				const auto flush = wclapExt.cast<const wclap_plugin_params>()[&wclap_plugin_params::flush];
-				mainFlush.take(*this, mainThread, flush, "params.flush");
-				if (audioAttached) audioFlush.take(*this, audioThread, flush, "params.flush");
-			}
-			paramsExt = wclapExt.cast<const wclap_plugin_params>();
 			static const clap_plugin_params ext{
 				.count=clapPluginMethod<&Plugin::params_count>(),
 				.get_info=clapPluginMethod<&Plugin::params_get_info>(),
@@ -994,15 +1054,11 @@ private:
 			};
 			return &ext;
 		} else if (!std::strcmp(pluginExtId, CLAP_EXT_TAIL)) {
-			if (!tailExt) tailGet.take(*this, mainThread, wclapExt.cast<const wclap_plugin_tail>()[&wclap_plugin_tail::get], "tail.get");
-			tailExt = wclapExt.cast<const wclap_plugin_tail>();
 			static const clap_plugin_tail ext{
 				.get=clapPluginMethod<&Plugin::tail_get>(),
 			};
 			return &ext;
 		} else if (!std::strcmp(pluginExtId, CLAP_EXT_THREAD_POOL)) {
-			if (!threadPoolExt) poolExec.take(*this, mainThread, wclapExt.cast<const wclap_plugin_thread_pool>()[&wclap_plugin_thread_pool::exec], "thread_pool.exec");
-			threadPoolExt = wclapExt.cast<const wclap_plugin_thread_pool>();
 			static const clap_plugin_thread_pool ext{
 				.exec=clapPluginMethod<&Plugin::threadPool_exec>(),
 			};
@@ -1059,7 +1115,7 @@ private:
 		for (size_t i = 0; i < count; ++i) to[i] = from[i];
 	}
 
-	Pointer<const wclap_plugin_ambisonic> ambisonicExt;
+	Extension<wclap_plugin_ambisonic> ambisonicExt;
 	bool ambisonic_is_config_supported(const clap_ambisonic_config_t *config) {
 		auto scoped = module.arenaPool.scoped();
 		auto configPtr = scoped.copyAcross(wclap_ambisonic_config{config->ordering, config->normalization});
@@ -1076,15 +1132,15 @@ private:
 		return true;
 	}
 
-	Pointer<const wclap_plugin_audio_ports_activation> audioPortsActivationExt;
+	Extension<wclap_plugin_audio_ports_activation> audioPortsActivationExt;
 	bool audioPortsActivation_can_activate_while_processing() {
 		return mainThread->call(audioPortsActivationExt[&wclap_plugin_audio_ports_activation::can_activate_while_processing], ptr);
 	}
 	bool audioPortsActivation_set_active(bool is_input, uint32_t port_index, bool is_active, uint32_t sample_size) {
-		return mainThread->call(audioPortsActivationExt[&wclap_plugin_audio_ports_activation::set_active], ptr, is_input, port_index, is_active, sample_size);
+		return portSetActive(ptr, is_input, port_index, is_active, sample_size);
 	}
 	
-	Pointer<const wclap_plugin_audio_ports_config> audioPortsConfigExt;
+	Extension<wclap_plugin_audio_ports_config> audioPortsConfigExt;
 	uint32_t audioPortsConfig_count() {
 		return mainThread->call(audioPortsConfigExt[&wclap_plugin_audio_ports_config::count], ptr);
 	}
@@ -1112,7 +1168,7 @@ private:
 		return mainThread->call(audioPortsConfigExt[&wclap_plugin_audio_ports_config::select], ptr, config_id);
 	}
 
-	Pointer<const wclap_plugin_audio_ports_config_info> audioPortsConfigInfoExt;
+	Extension<wclap_plugin_audio_ports_config_info> audioPortsConfigInfoExt;
 	uint32_t audioPortsConfigInfo_current_config() {
 		return mainThread->call(audioPortsConfigInfoExt[&wclap_plugin_audio_ports_config_info::current_config], ptr);
 	}
@@ -1134,7 +1190,7 @@ private:
 		return true;
 	}
 
-	Pointer<const wclap_plugin_audio_ports> audioPortsExt;
+	Extension<wclap_plugin_audio_ports> audioPortsExt;
 	uint32_t audioPorts_count(bool isInput) {
 		return mainThread->call(audioPortsExt[&wclap_plugin_audio_ports::count], ptr, isInput);
 	}
@@ -1156,7 +1212,7 @@ private:
 		return result;
 	}
 
-	Pointer<const wclap_plugin_configurable_audio_ports> configurableAudioPortsExt;
+	Extension<wclap_plugin_configurable_audio_ports> configurableAudioPortsExt;
 	// Both methods have the same shape, but one actually applies the changes
 	template<bool applyChanges>
 	bool configurableAudioPorts_method(const clap_audio_port_configuration_request *requests, uint32_t request_count) {
@@ -1195,7 +1251,8 @@ private:
 		return configurableAudioPorts_method<true>(requests, request_count);
 	}
 	
-	Pointer<const wclap_plugin_gui> guiExt;
+	Extension<wclap_plugin_gui> guiExt;
+	static constexpr int32_t kLongestPageStart = 16*1024*1024; // it may be a whole page (data:)
 	std::string pageStart() {
 		std::string uri(2048, 0);
 		auto length = webview_get_uri(uri.data(), uint32_t(uri.size()));
@@ -1348,12 +1405,12 @@ private:
 		return pageGui.setVisible(false);
 	}
 
-	Pointer<const wclap_plugin_latency> latencyExt;
+	Extension<wclap_plugin_latency> latencyExt;
 	uint32_t latency_get() {
 		return mainThread->call(latencyExt[&wclap_plugin_latency::get], ptr);
 	}
 
-	Pointer<const wclap_plugin_note_name> noteNameExt;
+	Extension<wclap_plugin_note_name> noteNameExt;
 	uint32_t noteName_count() {
 		return mainThread->call(noteNameExt[&wclap_plugin_note_name::count], ptr);
 	}
@@ -1372,7 +1429,7 @@ private:
 		return true;
 	}
 
-	Pointer<const wclap_plugin_note_ports> notePortsExt;
+	Extension<wclap_plugin_note_ports> notePortsExt;
 	uint32_t notePorts_count(bool isInput) {
 		return mainThread->call(notePortsExt[&wclap_plugin_note_ports::count], ptr, isInput);
 	}
@@ -1392,7 +1449,7 @@ private:
 		return result;
 	}
 
-	Pointer<const wclap_plugin_param_indication> paramIndicationExt;
+	Extension<wclap_plugin_param_indication> paramIndicationExt;
 	void paramIndication_set_mapping(uint32_t param_id, bool has_mapping, const clap_color *color, const char *label, const char *description) {
 		auto scoped = module.arenaPool.scoped();
 		Pointer<wclap_color> colorPtr{0};
@@ -1409,7 +1466,7 @@ private:
 		return mainThread->call(paramIndicationExt[&wclap_plugin_param_indication::set_automation], ptr, param_id, automation_state, colorPtr);
 	}
 
-	Pointer<const wclap_plugin_params> paramsExt;
+	Extension<wclap_plugin_params> paramsExt;
 	uint32_t params_count() {
 		return mainThread->call(paramsExt[&wclap_plugin_params::count], ptr);
 	}
@@ -1511,7 +1568,7 @@ private:
 		eventsInUse.store(false, std::memory_order_release);
 	}
 
-	Pointer<const wclap_plugin_preset_load> presetLoadExt;
+	Extension<wclap_plugin_preset_load> presetLoadExt;
 	bool presetLoad_from_location(uint32_t location_kind, const char *location, const char *load_key) {
 		auto scoped = module.arenaPool.scoped();
 		Pointer<const char> locationPtr{0}, loadKeyPtr{0};
@@ -1520,7 +1577,7 @@ private:
 		return mainThread->call(presetLoadExt[&wclap_plugin_preset_load::from_location], ptr, location_kind, locationPtr, loadKeyPtr);
 	}
 
-	Pointer<const wclap_plugin_remote_controls> remoteControlsExt;
+	Extension<wclap_plugin_remote_controls> remoteControlsExt;
 	uint32_t remoteControls_count() {
 		return mainThread->call(remoteControlsExt[&wclap_plugin_remote_controls::count], ptr);
 	}
@@ -1542,7 +1599,7 @@ private:
 		return true;
 	}
 
-	Pointer<const wclap_plugin_render> renderExt;
+	Extension<wclap_plugin_render> renderExt;
 	bool render_has_hard_realtime_requirement() {
 		return mainThread->call(renderExt[&wclap_plugin_render::has_hard_realtime_requirement], ptr);
 	}
@@ -1550,7 +1607,7 @@ private:
 		return mainThread->call(renderExt[&wclap_plugin_render::set], ptr, mode);
 	}
 
-	Pointer<const wclap_plugin_state_context> stateContextExt;
+	Extension<wclap_plugin_state_context> stateContextExt;
 	bool stateContext_save(const clap_ostream_t *stream, uint32_t context_type) {
 		auto scoped = module.arenaPool.scoped(); // use any arena (main thread)
 		auto streamPtr = scoped.copyAcross(module.ostreamTemplate);
@@ -1574,7 +1631,7 @@ private:
 		return result;
 	}
 	
-	Pointer<const wclap_plugin_state> stateExt;
+	Extension<wclap_plugin_state> stateExt;
 	bool state_save(const clap_ostream_t *stream) {
 		auto scoped = module.arenaPool.scoped(); // use any arena (main thread)
 		auto streamPtr = scoped.copyAcross(module.ostreamTemplate);
@@ -1598,7 +1655,7 @@ private:
 		return result;
 	}
 	
-	Pointer<const wclap_plugin_surround> surroundExt;
+	Extension<wclap_plugin_surround> surroundExt;
 	bool surround_is_channel_mask_supported(uint64_t channel_mask) {
 		return mainThread->call(surroundExt[&wclap_plugin_surround::is_channel_mask_supported], ptr, channel_mask);
 	}
@@ -1610,31 +1667,31 @@ private:
 		return result;
 	}
 
-	Pointer<const wclap_plugin_tail> tailExt;
+	Extension<wclap_plugin_tail> tailExt;
 	uint32_t tail_get() {
 		return tailGet(ptr);
 	}
 
-	Pointer<const wclap_plugin_thread_pool> threadPoolExt;
+	Extension<wclap_plugin_thread_pool> threadPoolExt;
 	void threadPool_exec(uint32_t task_index) {
 		auto *outer = std::exchange(poolPlugin, this);
 		poolExec(ptr, task_index);
 		poolPlugin = outer;
 	}
 
-	Pointer<const wclap_plugin_timer_support> timerSupportExt;
+	Extension<wclap_plugin_timer_support> timerSupportExt;
 	void timerSupport_on_timer(clap_id timer_id) {
 		if (timer_id == pagePump) return wclap_bridge::PageView::pump();
 		if (!timerSupportExt) return;
 		return mainThread->call(timerSupportExt[&wclap_plugin_timer_support::on_timer], ptr, timer_id);
 	}
 
-	Pointer<const wclap_plugin_track_info> trackInfoExt;
+	Extension<wclap_plugin_track_info> trackInfoExt;
 	void trackInfo_changed() {
 		return mainThread->call(trackInfoExt[&wclap_plugin_track_info::changed], ptr);
 	}
 
-	Pointer<const wclap_plugin_voice_info> voiceInfoExt;
+	Extension<wclap_plugin_voice_info> voiceInfoExt;
 	bool voiceInfo_get(clap_voice_info *info) {
 		auto scoped = module.arenaPool.scoped();
 		auto infoPtr = scoped.reserveBlank<wclap_voice_info>();
@@ -1649,7 +1706,7 @@ private:
 	}
 
 	std::atomic<bool> wasFileUri = false;
-	Pointer<const wclap_plugin_webview> webviewExt;
+	Extension<wclap_plugin_webview> webviewExt;
 	int32_t webview_get_uri(char *uri, uint32_t uriCapacity) {
 		auto scoped = module.arenaPool.scoped(); // use any arena (main thread)
 		auto uriPtr = scoped.array<char>(uriCapacity);
