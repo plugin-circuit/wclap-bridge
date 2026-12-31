@@ -136,6 +136,7 @@ int unusedKeys(PageView &view, void *parent, char key) {
 		[NSApp sendEvent:event];
 		pump(300);
 	}
+	for (int i = 0; i < 100 && host.keys < 2; ++i) pump(20); // WebKit gives them back when the page has seen them
 	return host.keys;
 }
 

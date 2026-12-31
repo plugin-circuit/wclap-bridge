@@ -803,7 +803,7 @@ void testFiles() {
 	    " const t = new TextDecoder().decode(e.data); if (t.startsWith('run'))"
 	    " { const at = t.indexOf(':'), n = t.slice(3, at);"
 	    " try { say(n + '=' + await eval(t.slice(at + 1))) } catch (x) { say(n + '=error ' + x) } } }); "
-	    "say('hello')</script>");
+	    "say('hello') /* \xc3\xa9 \"^|`[\\]~ %41 */</script>");
 	talking.options.dialogs.message = [&](PageDialogs::Kind, const std::string &text, const std::string &,
 	                                      std::function<void(std::optional<std::string>)> done) {
 		asked += text + "|";
@@ -835,8 +835,8 @@ void testFiles() {
 	if (told.empty()) return;
 	const auto start = PageCore(talking.options, "https", ".localhost").startUrl;
 	const bool isSame = told.find("[" + start + "]") != std::string::npos;
-	std::printf("     its address when it loads again is %s: ours %s, told %s\n", isSame ? "unchanged" : "CHANGED",
-	    start.c_str(), told.c_str());
+	std::printf("     its address when it loads again is %s\n",
+	    isSame ? "unchanged" : ("CHANGED: ours " + start + ", told " + told).c_str());
 }
 
 void testMessages() {
@@ -1820,7 +1820,10 @@ void testLook() {
 		check(typed <= 1, "not what is typed into a text field", std::to_string(typed));
 		same(page.run("field.value"), "a", "which gets it");
 		page.run("(field.blur(), 0)");
-		check(harness::unusedKeys(*page.view, parent, ' ') == 2, "again after leaving the field");
+		const int after = harness::unusedKeys(*page.view, parent, ' ');
+		check(after == 2, "again after leaving the field",
+		    std::to_string(after) + ", the page saw " +
+		        page.run("keys.join('|') + ' in ' + document.activeElement.tagName"));
 	}
 	page.view.reset();
 	harness::closeParent(parent);

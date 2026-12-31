@@ -23,7 +23,7 @@ static std::string narrow(LPCWSTR text) {
 	std::string result(size_t(WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr)), 0);
 	WideCharToMultiByte(CP_UTF8, 0, text, -1, result.data(), int(result.size()), nullptr, nullptr);
 	result.pop_back(); // the zero
-	return result.substr(0, 200);
+	return result.substr(0, 4000);
 }
 
 static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l) {
