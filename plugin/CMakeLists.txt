@@ -77,3 +77,18 @@ make_clapfirst_plugins(
 	AUV2_SUBTYPE_CODE "Wclp" # plugin ID
 	AUV2_INSTRUMENT_TYPE "aufx" # kAudioUnitType_Effect
 )
+
+option(WCLAP_BRIDGE_PLUGIN_TESTS "Test the plugin's entry with a bridge made up for it" OFF)
+if(WCLAP_BRIDGE_PLUGIN_TESTS)
+	enable_testing()
+	add_executable(entry-test
+		${CMAKE_CURRENT_SOURCE_DIR}/../tests/entry/entry-test.cpp
+		${CMAKE_CURRENT_SOURCE_DIR}/source/wclap-bridge-plugin.cpp
+	)
+	target_include_directories(entry-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+	target_link_libraries(entry-test PRIVATE clap semver)
+	if(WIN32)
+		target_link_libraries(entry-test PRIVATE shell32 ole32)
+	endif()
+	add_test(NAME entry COMMAND entry-test)
+endif()

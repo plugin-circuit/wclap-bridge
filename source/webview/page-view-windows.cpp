@@ -132,7 +132,10 @@ public:
 
 	~WindowsPageView() override {
 		core->closed = true;
-		requests.cancelAll();
+		// Only the host can tell the user now: a message box would keep it from going on
+		requests.cancelAll([this](const std::string &name, int more, bool cancelled) {
+			core->notice(core->notAskedToSave(name, more, cancelled));
+		});
 		questions.clear(); // refused as they go, while there is still COM
 		if (controller) controller->Close();
 		if (window) {

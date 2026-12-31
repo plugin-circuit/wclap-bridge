@@ -146,7 +146,9 @@ public:
 		setOwner(view, nullptr);
 		setOwner(delegate, nullptr);
 		answerPoll(nil);
-		requests.cancelAll();
+		requests.cancelAll([this](const std::string &name, int more, bool cancelled) {
+			notice(*core, string(core->notAskedToSave(name, more, cancelled)));
+		});
 		view.navigationDelegate = nil;
 		view.UIDelegate = nil;
 		[view stopLoading];
@@ -350,7 +352,7 @@ private:
 	}
 	void notSaved(NSURL *target, NSError *error) {
 		auto *text = whyNotSaved(target, error);
-		requests.tell([=, this] { tellUser(text); });
+		requests.tell([=, this] { tellUser(text); }, [=, this] { notice(*core, text); });
 	}
 	// Whether we hear when the user closes it
 	bool tellUser(NSString *text) {

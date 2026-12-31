@@ -65,10 +65,10 @@ jobs:
           cd plugin
           # Linux workarounds for wclap-cpp
           if [ "$RUNNER_OS" = "Linux" ]; then
-            cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            cmake -B build -DCMAKE_BUILD_TYPE=Release -DWCLAP_BRIDGE_PLUGIN_TESTS=ON \
               -DCMAKE_CXX_FLAGS="-include mutex -Wno-error=changes-meaning"
           else
-            cmake -B build -DCMAKE_BUILD_TYPE=Release
+            cmake -B build -DCMAKE_BUILD_TYPE=Release -DWCLAP_BRIDGE_PLUGIN_TESTS=ON
           fi
           cmake --build build --config Release --parallel
 
@@ -76,7 +76,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           cd plugin
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DWCLAP_BRIDGE_PLUGIN_TESTS=ON
           cmake --build build --config Release --parallel
 
       - name: List outputs (Unix)
@@ -153,7 +153,10 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: |
           cd build
-          ctest --verbose
+          failed=0
+          ctest --verbose || failed=1
+          ctest --verbose --test-dir ../plugin/build || failed=1
+          exit $failed
 
       - name: Run tests (Windows)
         if: ${{ !cancelled() && runner.os == 'Windows' }}
@@ -162,6 +165,9 @@ jobs:
           Copy-Item build\_deps\wasmtime-c-api-src\lib\wasmtime.dll build\Release\ -ErrorAction SilentlyContinue
           cd build
           ctest --verbose -C Release
+          $failed = $LASTEXITCODE
+          ctest --verbose -C Release --test-dir ../plugin/build
+          exit ($failed -bor $LASTEXITCODE)
 
       - name: Test the web view on its own
         if: ${{ !cancelled() }}

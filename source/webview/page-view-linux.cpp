@@ -165,7 +165,9 @@ public:
 		core->closed = true;
 		const IgnoreErrors ignore;
 		answerPoll({});
-		requests.cancelAll();
+		requests.cancelAll([this](const std::string &name, int more, bool cancelled) {
+			notice(*core, core->notAskedToSave(name, more, cancelled));
+		});
 		if (checking) g_source_remove(checking);
 		g_object_set_data(G_OBJECT(view), kOwner, nullptr);
 		g_signal_handlers_disconnect_by_data(view, this);
@@ -450,7 +452,8 @@ private:
 		       (why.empty() ? "" : "\n" + why);
 	}
 	void notSaved(const std::filesystem::path &target, const std::string &why) {
-		requests.tell([this, text = whyNotSaved(target, why)] { showAlert(text); });
+		const auto text = whyNotSaved(target, why);
+		requests.tell([this, text] { showAlert(text); }, [this, text] { notice(*core, text); });
 	}
 	void showAlert(const std::string &text) {
 		if (const auto show = dialogs.message) // a copy: it may close us

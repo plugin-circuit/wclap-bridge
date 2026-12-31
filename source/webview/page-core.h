@@ -297,9 +297,9 @@ public:
 			mayNotify = Clock::time_point::max();
 		});
 	}
-	// `show` tells the user something, once no dialog is open.
-	void tell(std::function<void()> show) {
-		waiting.push_back({std::move(show), {}, {}});
+	// `show` tells the user something, once no dialog is open; `leave` does if the page goes before that.
+	void tell(std::function<void()> show, std::function<void()> leave = {}) {
+		waiting.push_back({std::move(show), {}, {}, std::move(leave)});
 		next();
 	}
 	// A web view wants each question answered once, also when the page goes. Returned for the dialog: takes the answer,
@@ -324,17 +324,25 @@ public:
 			if (!stillHere.expired()) next();
 		};
 	}
-	void cancelAll() {
+	// The page goes. `leave` tells of the refused files that nobody was told of, like `show` of tellRefused(). Not if a
+	// page without input has had its message: it would get another one with each view.
+	void cancelAll(const std::function<void(const std::string &name, int more, bool cancelled)> &leave = {}) {
 		alive.reset();
 		for (auto &[_, cancel] : std::exchange(open, {})) cancel();
-		for (const auto &question : std::exchange(waiting, {}))
+		for (const auto &question : std::exchange(waiting, {})) {
 			if (question.drop) question.drop();
+			else if (question.leave) question.leave();
+		}
+		const int files = std::exchange(refusedFiles, 0);
+		if (files && leave && mayNotify != Clock::time_point::max())
+			leave(std::exchange(refusedName, {}), files - 1, refusedByCancel);
 	}
 
 private:
 	struct Question {
 		std::function<void()> show, drop; // drop: only for saving
 		PageFile file;
+		std::function<void()> leave = {};
 	};
 	struct Click {
 		int number, saves;

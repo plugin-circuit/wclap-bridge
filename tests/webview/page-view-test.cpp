@@ -626,6 +626,21 @@ void testLimits() {
 		r.cancelAll();
 		check(did.size() == 1 + 7 * 2, "each is told when the page goes", did);
 	}
+	{ // messages that wait when the page goes
+		PageRequests r;
+		std::string did;
+		const auto leave = [&](const std::string &name, int more, bool) { did += name + std::to_string(more); };
+		r.userInput();
+		r.tell([&] { did += "shown "; }, [&] { did += "left "; });
+		const auto question = r.add(Ask::alert, text);
+		r.tell([&] { did += "shown "; }, [&] { did += "left "; });
+		r.refuse("a"), r.refuse("b");
+		r.cancelAll(leave);
+		question("");
+		same(did, "shown left a1", "what waits behind a dialog is told when the page goes");
+		r.cancelAll(leave);
+		same(did, "shown left a1", "once");
+	}
 	{ // files WebKit doesn't come with
 		PageDownloads d;
 		std::vector<std::string> missing, lost;
@@ -1407,6 +1422,27 @@ void testDialogs(bool canReplaceFileDialog) {
 		} else skip("a download ends with its view");
 #endif
 	}
+#ifndef _WIN32 // where WebView2 writes the files
+	{          // a message that waits behind a dialog when the view is closed
+		Page two;
+		std::vector<std::function<void(fs::path)>> open;
+		two.options.dialogs.saveFile = [&](const std::string &, std::function<void(fs::path)> done) {
+			open.push_back(std::move(done));
+		};
+		two.files["/files.html"] = "x";
+		two.open();
+		two.view->attach(parent);
+		two.view->setVisible(true);
+		two.clickOnly(downloads({{"first", served}, {"second", served}}));
+		waitFor([&] { return !open.empty(); }, 5000);
+		harness::pump(300);
+		if (!open.empty()) open[0](temporary / "folder"); // can't be written to
+		check(open.size() == 2 && two.notices->empty(), "the next dialog is open", std::to_string(open.size()));
+		two.view.reset();
+		check(two.notices->size() == 1 && two.notices->at(0).find("couldn") != std::string::npos,
+		    "the message that waited for it is shown without the view", std::to_string(two.notices->size()));
+	}
+#endif
 #ifdef __APPLE__
 	{ // the view is in no window
 		Page alone;

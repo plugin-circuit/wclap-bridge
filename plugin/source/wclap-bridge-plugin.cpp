@@ -9,6 +9,7 @@
 #include <iostream>
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <cstring>
 #include <vector>
@@ -192,13 +193,17 @@ struct Plugin {
 };
 static struct std::vector<Plugin> pluginList;
 
-// Versions are whatever a plugin says, and the parser throws if they aren't any
-static bool isNewer(const std::string &version, const std::string &than) {
+// Versions are whatever a plugin says, and the parser throws if they aren't any. Any real one is newer than those.
+static std::optional<semver::version> versionOf(const std::string &text) {
 	try {
-		return semver::version::parse(version, false) > semver::version::parse(than, false);
+		return semver::version::parse(text, false);
 	} catch (const std::exception &) {
-		return false;
+		return {};
 	}
+}
+static bool isNewer(const std::string &version, const std::string &than) {
+	const auto ours = versionOf(version), theirs = versionOf(than);
+	return ours && (!theirs || *ours > *theirs);
 }
 
 static bool loadWclaps() {
@@ -211,7 +216,12 @@ static bool loadWclaps() {
 	
 	for (size_t wclapIndex = 0; wclapIndex < wclapList.size(); ++wclapIndex) {
 		auto &wclap = wclapList[wclapIndex];
-		wclap.scanPlugins(); // TODO: cache this
+		try { // one that is broken must not take the others along
+			wclap.scanPlugins(); // TODO: cache this
+		} catch (const std::exception &e) {
+			std::cerr << "WCLAP bridge plugin: left one out: " << e.what() << std::endl;
+			wclap.plugins.clear();
+		}
 
 		for (size_t pluginIndex = 0; pluginIndex < wclap.plugins.size(); ++pluginIndex) {
 			auto &desc = wclap.plugins[pluginIndex];
@@ -271,7 +281,7 @@ CLAP_EXPORT bool clap_init(const char *modulePath) {
 
 CLAP_EXPORT void clap_deinit() {
 	std::lock_guard<std::mutex> lock{initMutex};
-	if (--initCounter) return;
+	if (!initCounter || --initCounter) return; // clap-wrapper calls it after a failed clap_init(), too
 	unloadWclaps();
 }
 
