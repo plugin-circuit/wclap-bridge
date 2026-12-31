@@ -575,20 +575,21 @@ struct InstanceImpl {
 		}
 		return size <= memorySize && wasmP <= memorySize - size;
 	}
-	// Null if it's larger than the memory
-	uint8_t * wasmMemory(uint64_t wasmP, uint64_t size) {
+	// Calls `use` with a pointer to this part of the memory, moved inside it. False if it's larger than the memory.
+	// Without shared memory, growing can move it, so it stays locked until `use` is done.
+	template<class Use>
+	bool withMemory(uint64_t wasmP, uint64_t size, Use &&use) {
+		auto inside = [&](uint8_t *memory, uint64_t memorySize) {
+			if (size > memorySize) return false;
+			use(memory + std::min<uint64_t>(wasmP, memorySize - size));
+			return true;
+		};
 		if (group.wtSharedMemory) {
-			auto memorySize = wasmtime_sharedmemory_data_size(group.wtSharedMemory);
-			if (size > memorySize) return nullptr;
-			wasmP = std::min<uint64_t>(wasmP, memorySize - size);
-			return wasmtime_sharedmemory_data(group.wtSharedMemory) + wasmP;
-		} else {
-			std::lock_guard<wclap_bridge::RecursiveSpinMutex> lock(callMutex);
-			auto memorySize = wasmtime_memory_data_size(wtContext, &wtMemory);
-			if (size > memorySize) return nullptr;
-			wasmP = std::min<uint64_t>(wasmP, memorySize - size);
-			return wasmtime_memory_data(wtContext, &wtMemory) + wasmP;
+			const auto memorySize = wasmtime_sharedmemory_data_size(group.wtSharedMemory);
+			return inside(wasmtime_sharedmemory_data(group.wtSharedMemory), memorySize);
 		}
+		std::lock_guard<wclap_bridge::RecursiveSpinMutex> lock(callMutex);
+		return inside(wasmtime_memory_data(wtContext, &wtMemory), wasmtime_memory_data_size(wtContext, &wtMemory));
 	}
 
 	// Looks a function up and compares its signature. Not on the audio thread: it allocates.
@@ -654,32 +655,28 @@ struct InstanceImpl {
 
 	template<class V>
 	bool getArray(wclap32::Pointer<V> ptr, std::remove_cv_t<V> *result, size_t count) {
-		auto *wasmMem = wasmMemory(ptr.wasmPointer, sizeof(V)*count);
-		if (!wasmMem) return false;
-		std::memcpy(result, wasmMem, sizeof(V)*count);
-		return true;
+		return withMemory(ptr.wasmPointer, sizeof(V)*count, [&](uint8_t *memory) {
+			std::memcpy(result, memory, sizeof(V)*count);
+		});
 	}
 	template<class V>
 	bool setArray(wclap32::Pointer<V> ptr, const V *value, size_t count) {
-		auto *wasmMem = wasmMemory(ptr.wasmPointer, sizeof(V)*count);
-		if (!wasmMem) return false;
-		std::memcpy(wasmMem, value, sizeof(V)*count);
-		return true;
+		return withMemory(ptr.wasmPointer, sizeof(V)*count, [&](uint8_t *memory) {
+			std::memcpy(memory, value, sizeof(V)*count);
+		});
 	}
 
 	template<class V>
 	bool getArray(wclap64::Pointer<V> ptr, std::remove_cv_t<V> *result, size_t count) {
-		auto *wasmMem = wasmMemory(ptr.wasmPointer, sizeof(V)*count);
-		if (!wasmMem) return false;
-		std::memcpy(result, wasmMem, sizeof(V)*count);
-		return true;
+		return withMemory(ptr.wasmPointer, sizeof(V)*count, [&](uint8_t *memory) {
+			std::memcpy(result, memory, sizeof(V)*count);
+		});
 	}
 	template<class V>
 	bool setArray(wclap64::Pointer<V> ptr, const V *value, size_t count) {
-		auto *wasmMem = wasmMemory(ptr.wasmPointer, sizeof(V)*count);
-		if (!wasmMem) return false;
-		std::memcpy(wasmMem, value, sizeof(V)*count);
-		return true;
+		return withMemory(ptr.wasmPointer, sizeof(V)*count, [&](uint8_t *memory) {
+			std::memcpy(memory, value, sizeof(V)*count);
+		});
 	}
 
 	template<class Return, class... Args>

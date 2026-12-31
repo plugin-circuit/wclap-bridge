@@ -355,6 +355,11 @@ struct Plugin {
 		return false;
 	}
 
+	bool isInMemory(uint64_t at, uint64_t size) const {
+		auto *impl = module.instanceGroup->implFor(mainThread);
+		return impl && impl->isInMemory(at, size);
+	}
+
 	std::recursive_mutex hostStreamsMutex;
 	const clap_istream *hostIstream = nullptr;
 	const clap_ostream *hostOstream = nullptr;
@@ -362,7 +367,7 @@ struct Plugin {
 	// assume a single call transfers everything (e.g. webview get_resource, state save/load).
 	int64_t istreamRead(Pointer<void> buffer, uint64_t size) {
 		std::unique_lock<std::recursive_mutex> lock{hostStreamsMutex};
-		if (!hostIstream) return -1;
+		if (!hostIstream || !isInMemory(buffer.wasmPointer, size)) return -1;
 
 		unsigned char localBuffer[1024];
 		uint64_t total = 0;
@@ -379,13 +384,13 @@ struct Plugin {
 	}
 	int64_t ostreamWrite(Pointer<const void> buffer, uint64_t size) {
 		std::unique_lock<std::recursive_mutex> lock{hostStreamsMutex};
-		if (!hostOstream) return -1;
+		if (!hostOstream || !isInMemory(buffer.wasmPointer, size)) return -1;
 
 		unsigned char localBuffer[1024];
 		uint64_t total = 0;
 		while (total < size) {
 			auto chunk = std::min<uint64_t>(size - total, sizeof(localBuffer));
-			mainThread->getArray((buffer.cast<unsigned char>() + total), localBuffer, (size_t)chunk);
+			if (!mainThread->getArray((buffer.cast<unsigned char>() + total), localBuffer, (size_t)chunk)) return -1;
 			uint64_t written = 0;
 			while (written < chunk) {
 				auto result = hostOstream->write(hostOstream, localBuffer + written, chunk - written);
@@ -399,8 +404,7 @@ struct Plugin {
 	std::mutex webviewMessageMutex;
 	std::vector<unsigned char> webviewMessageBuffer;
 	bool webviewSend(Pointer<const void> buffer, uint64_t size) {
-		auto *impl = module.instanceGroup->implFor(mainThread);
-		if (!impl || !impl->isInMemory(buffer.wasmPointer, size)) return false;
+		if (!isInMemory(buffer.wasmPointer, size)) return false;
 		std::unique_lock<std::mutex> lock{webviewMessageMutex};
 		webviewMessageBuffer.resize(size); // main thread, it's fine
 		mainThread->getArray(buffer.cast<unsigned char>(), webviewMessageBuffer.data(), size);
