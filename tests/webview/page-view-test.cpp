@@ -18,11 +18,16 @@ namespace fs = std::filesystem;
 namespace {
 
 int passed = 0, failed = 0, skipped = 0;
+double seconds() { // since the start, to find what a slow machine waited for
+	static const auto start = std::chrono::steady_clock::now();
+	return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
 void check(bool ok, const std::string &what, const std::string &got = {}) {
 	++(ok ? passed : failed);
 	if (!ok || std::getenv("VERBOSE"))
 		std::printf(
 		    "%s %s%s%s\n", ok ? "ok  " : "FAIL", what.c_str(), got.empty() ? "" : ": ", got.substr(0, 300).c_str());
+	if (!ok) std::printf("     at %.1f s\n", seconds());
 	std::fflush(stdout);
 }
 void same(const std::string &got, const std::string &wanted, const std::string &what) {
@@ -42,15 +47,17 @@ bool waitFor(const std::function<bool()> &done, int milliseconds = 20000) {
 	return true;
 }
 
-// A page that answers: run(js) sends code to it as a message and waits for the text it sends back
+// A page that answers: run(js) sends code to it as a message, with a number, and waits for the text it sends back with
+// the same number
 const char *const kPage = R"html(<!doctype html><title>test</title><body><script>
 const say = (text) => window.parent.postMessage(new TextEncoder().encode(text), '*')
 const received = []
 window.addEventListener('message', async (event) => {
 	if (!(event.data instanceof ArrayBuffer)) return
 	const text = new TextDecoder().decode(event.data)
-	if (!text.startsWith('run:')) return received.push(event)
-	try { say('=' + await eval(text.slice(4))) } catch (e) { say('=error ' + e) }
+	if (!text.startsWith('run')) return received.push(event)
+	const at = text.indexOf(':'), number = text.slice(3, at)
+	try { say(number + '=' + await eval(text.slice(at + 1))) } catch (e) { say(number + '=error ' + e) }
 })
 say('hello')
 </script>)html";
@@ -89,22 +96,37 @@ struct Page {
 		return std::find(messages.begin(), messages.end(), message) != messages.end();
 	}
 	bool send(const std::string &data) { return view->send(data.data(), data.size()); }
-	std::string answer() {
+	std::string answer(const std::string &number = "") {
 		std::string text = "(no answer)";
 		waitFor([&] {
-			for (auto m = messages.begin(); m != messages.end(); ++m) {
-				if (m->rfind('=', 0) != 0) continue;
-				text = m->substr(1);
-				messages.erase(m);
-				return true;
+			for (auto m = messages.begin(); m != messages.end();) {
+				const auto end = m->find('=');
+				if (end == std::string::npos || m->find_first_not_of("0123456789") != end) {
+					++m;
+					continue;
+				}
+				const auto of = m->substr(0, end), got = m->substr(end + 1);
+				m = messages.erase(m);
+				if (of == number) {
+					text = got;
+					return true;
+				}
+				std::printf("     %.1f s: nobody waits for \"%s\" (%s, now %s)\n", seconds(),
+				    got.substr(0, 100).c_str(), of.empty() ? "a click's" : of.c_str(), number.c_str());
 			}
 			return false;
 		});
 		return text;
 	}
+	int runs = 0;
 	std::string run(const std::string &js) {
-		send("run:" + js);
-		return answer();
+		const auto number = std::to_string(++runs);
+		send("run" + number + ":" + js);
+		const auto text = answer(number);
+		if (text == "(no answer)")
+			std::printf(
+			    "     %.1f s: no answer in time to %s: %s\n", seconds(), number.c_str(), js.substr(0, 200).c_str());
+		return text;
 	}
 	void clickOnly(const std::string &js) {
 		harness::input(*view);
@@ -752,15 +774,29 @@ void testFiles() {
 	check(opened, "data: page", opened ? "" : harness::whyNoMessage(*data.view));
 
 	// both ways, and what isn't this page
+	std::string asked;
+	std::vector<std::string> links;
 	Page talking("com.example.data",
 	    "data:text/html,<body><script>const say = (t) => parent.postMessage(new TextEncoder().encode(t), '*');"
 	    "addEventListener('message', async (e) => { if (!(e.data instanceof ArrayBuffer)) return;"
-	    " const t = new TextDecoder().decode(e.data); if (t.startsWith('run:'))"
-	    " try { say('=' + await eval(t.slice(4))) } catch (x) { say('=error ' + x) } }); say('hello')</script>");
+	    " const t = new TextDecoder().decode(e.data); if (t.startsWith('run'))"
+	    " { const at = t.indexOf(':'), n = t.slice(3, at);"
+	    " try { say(n + '=' + await eval(t.slice(at + 1))) } catch (x) { say(n + '=error ' + x) } } }); "
+	    "say('hello')</script>");
+	talking.options.dialogs.message = [&](PageDialogs::Kind, const std::string &text, const std::string &,
+	                                      std::function<void(std::optional<std::string>)> done) {
+		asked += text + "|";
+		done("");
+	};
+	talking.options.dialogs.openLink = [&](const std::string &url) { links.push_back(url); };
 	const bool talks = talking.open();
 	check(talks, "data: page that listens", talks ? "" : harness::whyNoMessage(*talking.view));
 	if (!talks) return;
 	same(talking.run("location.protocol"), "data:", "messages to it");
+	same(talking.run("confirm('sure?') + '/' + prompt('name?', 'x')"), "true/", "it may ask");
+	same(asked, "sure?|name?|", "with its texts");
+	talking.clickOnly("window.open('https://example.com/data')");
+	check(waitFor([&] { return !links.empty(); }) && links.back() == "https://example.com/data", "and open a link");
 	same(talking.run(
 	         "new Promise((done) => { const f = document.createElement('iframe'); f.src = 'about:blank';"
 	         " f.onload = () => { const w = f.contentWindow; let sent = 0; for (const text of ['n', 'mZXZpbA==']) try {"
@@ -773,6 +809,13 @@ void testFiles() {
 	talking.run("(location.href = 'about:blank', 0)");
 	harness::pump(500);
 	same(talking.run("location.protocol"), "data:", "it can't go to about:blank");
+	// To see in CI whether WebView2 leaves the address as it is, so that PageVisit could compare the first one, too
+	const auto told = harness::whyNoMessage(*talking.view);
+	if (told.empty()) return;
+	const auto start = PageCore(talking.options, "https", ".localhost").startUrl;
+	const bool isSame = told.find("[" + start + "]") != std::string::npos;
+	std::printf("     its address when it loads again is %s: ours %s, told %s\n", isSame ? "unchanged" : "CHANGED",
+	    start.c_str(), told.c_str());
 }
 
 void testMessages() {
@@ -1159,9 +1202,13 @@ void testDialogs(bool canReplaceFileDialog) {
 	for (const bool isBlob : {true, false}) {
 		const std::string what = isBlob ? "a blob" : "a served file", wanted = isBlob ? "new" : "x";
 		target = way;
+		asked.clear();
+		page.requests.push_back("nothing");
 		page.clickOnly(downloads({{"way.txt", isBlob ? blob("new") : served}}));
-		check(
-		    waitFor([&] { return content(real) == wanted; }) && fs::is_symlink(way), what + " goes where a link leads");
+		check(waitFor([&] { return content(real) == wanted; }) && fs::is_symlink(way),
+		    what + " goes where a link leads",
+		    "holds \"" + content(real) + "\", last served " + page.requests.back() + ", asked " +
+		        std::to_string(asked.size()) + ": " + (asked.empty() ? "" : asked.back()));
 		check(mode(real) == 0600, "to be read by the same people", std::to_string(mode(real)));
 	}
 	target = temporary / "folder" / "nowhere.txt";
@@ -1712,7 +1759,7 @@ int main(int argc, char **argv) {
 	const std::string library = argc > 1 ? argv[1] : "", only = argc > 2 ? argv[2] : "";
 	auto part = [&](const char *name, const std::function<void()> &test) {
 		if (!only.empty() && only != name) return;
-		std::printf("-- %s\n", name);
+		std::printf("-- %s (%.1f s)\n", name, seconds());
 		std::fflush(stdout);
 		test();
 	};

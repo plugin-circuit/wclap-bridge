@@ -466,7 +466,7 @@ private:
 			            SUCCEEDED(more->get_OriginalSourceFrameInfo(frame.out())) && frame) {
 				        LPWSTR source = nullptr;
 				        frame->get_Source(&source);
-				        if (!core->isOwnPage(take(source))) return;
+				        if (!core->isOwnMessage(take(source), visit)) return;
 			        }
 			        if (clicked) openLink(url);
 		        })
@@ -609,7 +609,7 @@ private:
 		}
 		LPWSTR source = nullptr, text = nullptr, initial = nullptr;
 		event->get_Uri(&source);
-		if (!core->isOwnPage(take(source)) || !requests.allows(Ask::message)) return; // as if cancelled
+		if (!core->isOwnMessage(take(source), visit) || !requests.allows(Ask::message)) return; // as if cancelled
 		const auto kind = type == COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT     ? PageDialogs::Kind::alert
 		                  : type == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM ? PageDialogs::Kind::confirm
 		                                                                    : PageDialogs::Kind::prompt;

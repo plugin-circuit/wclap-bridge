@@ -9,7 +9,7 @@ It's based on [Wasmtime](https://wasmtime.dev/), through the [C API](https://doc
 
 It's only been properly tested on MacOS, but builds on Windows/Linux.
 
-The web view for plugin GUIs (`source/webview/`, tests in `tests/webview/`) is tested on MacOS and Linux.  **On Windows it is only compiled: nothing of it has been run there yet.**  That includes detecting the user's input, the save dialog and its queue, the messages for files which weren't saved, and closing the view while one of its dialogs is open.
+The web view for plugin GUIs (`source/webview/`, tests in `tests/webview/`) is tested on MacOS and Linux, and on Windows only by those tests on CI's machines.  **The dialogs for files and messages are untested on Windows**, as are pages whose process crashed, transparent backgrounds and real DAWs there.
 
 ### Bridge plugin
 

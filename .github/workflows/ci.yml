@@ -140,8 +140,6 @@ jobs:
 
       - name: Validate CLAP plugin
         shell: bash
-        # On Windows its result is only shown until it has been seen to work there
-        continue-on-error: ${{ runner.os == 'Windows' }}
         run: |
           set -o pipefail
           plugin=$(find plugin/build -name "*.clap" | head -1)
@@ -175,4 +173,10 @@ jobs:
           cmake -S tests/webview -B build-webview -DCMAKE_BUILD_TYPE=Release
           cmake --build build-webview --config Release --parallel
           if [ "$RUNNER_OS" = "Linux" ]; then run="dbus-run-session xvfb-run -a"; fi
-          $run ctest --test-dir build-webview -C Release --verbose # says what was skipped
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            sw_vers; defaults read /System/Library/Frameworks/WebKit.framework/Resources/Info CFBundleVersion || true
+          fi
+          $run ctest --test-dir build-webview -C Release --verbose && exit # says what was skipped
+          # which of the failures come again
+          [ "$RUNNER_OS" != "macOS" ] || VERBOSE=1 build-webview/page-view-test "" dialogs || true
+          exit 1
