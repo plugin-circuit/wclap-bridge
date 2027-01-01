@@ -295,8 +295,21 @@ void testKeys() {
 	check(keys.back("one") == "one up" && keys.back("two") == "two up", "one key twice");
 	keys.press(1, "first"), keys.back("first"), keys.press(1, "repeat");
 	check(keys.release(1, "up") && keys.back("repeat") == "up", "a repeat that comes after the release");
-	for (int i = 0; i < 1000; ++i) keys.press(i, std::to_string(i));
-	check(!keys.isBack("0") && keys.isBack("999"), "not all are kept");
+	keys.press(1, "used at last"), keys.press(1, "its repeat");
+	check(!keys.release(1, "up") && keys.back("used at last") == "up", "the page uses only the repeat");
+	check(!keys.release(1, "again"), "which the host hears nothing of");
+	keys.press(1, "p"), keys.back("p"), keys.press(1, "r1"), keys.press(1, "r2");
+	check(keys.release(1, "up") && keys.back("r1") == "up" && keys.back("r2") == "up", "two repeats after the release");
+	keys.press(1, "used");
+	check(!keys.release(1, "up"), "then one the page uses");
+	Keys busy;
+	for (int i = 0; i < 100; ++i) busy.press(1, std::to_string(i));
+	bool all = !busy.release(1, "up");
+	for (int i = 0; i < 100; ++i) all = busy.back(std::to_string(i)) == "up" && all;
+	check(all && !busy.release(1, "again"), "100 repeats while the page is busy");
+	Keys many;
+	for (int i = 0; i < 3000; ++i) many.press(i, std::to_string(i));
+	check(!many.isBack("0") && many.isBack("2999"), "not all are kept");
 }
 
 void testLimits() {

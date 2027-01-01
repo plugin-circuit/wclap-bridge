@@ -263,9 +263,9 @@ public:
 		return release;
 	}
 	// Whether the host gets the release now
-	bool release(int key, Event event) {
-		const auto last = std::find_if(presses.rbegin(), presses.rend(), [&](const auto &p) { return p.key == key; });
-		if (last != presses.rend() && !last->release) last->release = std::move(event);
+	bool release(int key, const Event &event) {
+		for (auto &p : presses) // with its repeats: the page may use only some of them
+			if (p.key == key && !p.release) p.release = event;
 		return host.erase(key) > 0;
 	}
 
@@ -275,9 +275,9 @@ private:
 		Event event;
 		std::optional<Event> release;
 	};
-	static constexpr size_t kMost = 64; // the page may use them all
-	std::deque<Press> presses;          // the web view hasn't given back
-	std::set<int> host;                 // pressed ones the host got
+	static constexpr size_t kMost = 1024; // the page may use them all
+	std::deque<Press> presses;            // the web view hasn't given back
+	std::set<int> host;                   // pressed ones the host got
 };
 
 // What a page asks of the user: when it may, and which questions are still open.
